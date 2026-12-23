@@ -48,7 +48,12 @@
 ### 6. `⌨ 热键与日志`
 - 游戏内全局快捷键 `F1`~`F6` 开关（带高低音提示音，无需切出游戏）与实时操作日志。
 
-## 编译与运行
+## 下载与运行
+
+### 方式一：直接下载预编译版本（推荐）
+前往 [GitHub Releases](https://github.com/qpb8023/fc27-trainer/releases) 下载最新的 `fc27_trainer-v*-windows-x64.zip`（内含 `fc27_trainer.exe` 与 `trainer.toml`），解压后直接双击运行 `fc27_trainer.exe` 即可。
+
+### 方式二：从源码编译
 
 ```powershell
 # 编译 Release 版本
@@ -61,6 +66,15 @@ cd target\release
 
 # 命令行诊断 (验证冻结时间 AOB / g_Gameplay / 内存 TDB 球员库)
 .\fc27_trainer.exe --diag
+```
+
+### 发布新版本（自动打包 Release）
+
+推送符合语义化版本号的 tag（如 `v0.3.1`）即可自动触发 GitHub Actions 编译打包并发布到 Releases：
+
+```powershell
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ## 技术致谢
