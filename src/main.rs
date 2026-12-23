@@ -86,6 +86,7 @@ struct TrainerApp {
     perm_ovr99: bool,
     perm_all99: bool,
     perm_rejuv: bool,
+    perm_roles_plusplus: bool,
     replace_playstyles_mem: bool,
     active_category: SharedString,
     // 生涯模式页状态 (纯内存直改)
@@ -99,7 +100,7 @@ impl TrainerApp {
         let saved_edits = SavedEditsFile::load_from_disk();
         let pending_auto_reapply = saved_edits.auto_reapply && !saved_edits.players.is_empty();
         let mut init_log: Vec<SharedString> = vec![
-            "FC27 独立修改器 v0.3.12 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
+            "FC27 独立修改器 v0.3.19 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
         ];
         if !saved_edits.players.is_empty() {
             init_log.push(
@@ -186,12 +187,14 @@ impl TrainerApp {
             perm_ovr99: false,
             perm_all99: false,
             perm_rejuv: false,
+            perm_roles_plusplus: false,
             replace_playstyles_mem: false,
             active_category: "全部".into(),
             career: CareerBatchWrite {
                 team_max_form_and_heal: true,
                 team_anti_aging: false,
                 team_5star_all: false,
+                team_roles_plusplus: false,
                 team_potential_99: false,
                 team_all_99: false,
                 team_apply_playstyles: false,
@@ -384,14 +387,16 @@ impl TrainerApp {
         let Some(pl) = cat.players.get(cat_idx).cloned() else { return };
         self.player_id_str = pl.player_id.to_string();
         self.selected_player_label = format!(
-            "{} ({} | OVR {} / POT {} | {}★花式/{}★逆足 | Form {}/5)",
+            "{} ({} | OVR {} / POT {} | {}★花式/{}★逆足 | Form {}/5 | 角色 {}+/{}++)",
             pl.name,
             pl.team_name,
             pl.overall,
             pl.potential,
             pl.skill_moves + 1,
             pl.weak_foot,
-            pl.form
+            pl.form,
+            pl.role_plus_count(),
+            pl.role_plusplus_count(),
         )
         .into();
         self.sel_styles = pl.playstyle_bits().into_iter().collect();
@@ -660,6 +665,7 @@ impl TrainerApp {
             heal_and_clear_cards: self.heal_clear_cards,
             add_birthdate_days: self.perm_rejuv.then_some(5 * 365),
             positions: (!self.positions.is_empty()).then(|| (self.positions.clone(), self.append_positions)),
+            upgrade_roles_plusplus: self.perm_roles_plusplus,
             playstyles: (!self.sel_styles.is_empty() || self.replace_playstyles_mem)
                 .then(|| self.sel_styles.iter().copied().collect()),
             playstyles_plus: (!self.sel_styles_plus.is_empty() || self.replace_playstyles_mem)
@@ -1437,10 +1443,12 @@ impl TrainerApp {
                     .join("/");
                 let ps_cnt = pl.playstyle_bits().len();
                 let psp_cnt = pl.playstyle_plus_bits().len();
+                let rp_cnt = pl.role_plus_count();
+                let rpp_cnt = pl.role_plusplus_count();
                 let inj_tag = if pl.injury > 0 { " [伤]" } else { "" };
                 let saved_tag = if self.saved_edits.contains(pid) { " [已保存]" } else { "" };
                 let summary = format!(
-                    "[{:02}/{:02}] {}{}{}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  ID:{}",
+                    "[{:02}/{:02}] {}{}{}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  角色:{}+/{}++  |  ID:{}",
                     pl.overall,
                     pl.potential,
                     pl.name,
@@ -1453,6 +1461,8 @@ impl TrainerApp {
                     pl.form,
                     ps_cnt,
                     psp_cnt,
+                    rp_cnt,
+                    rpp_cnt,
                     pid
                 );
                 let item = div()
@@ -1475,6 +1485,17 @@ impl TrainerApp {
                                         cx.notify();
                                     }),
                                 ),
+                            )
+                            .child(
+                                button(ElementId::NamedInteger("rpppl".into(), pid as u64), "⬆角色全++", false)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let patch = DirectPlayerWrite {
+                                            upgrade_roles_plusplus: true,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 button(ElementId::NamedInteger("maxpl".into(), pid as u64), "⚡一键99+双5★", false)
@@ -1650,6 +1671,9 @@ impl TrainerApp {
             .child(button("prej", "返老还童 (-5岁)", self.perm_rejuv).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| { this.perm_rejuv = !this.perm_rejuv; cx.notify(); },
             )))
+            .child(button("prolepp", "⬆ 角色 + 全升 ++ (role1..9)", self.perm_roles_plusplus).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_roles_plusplus = !this.perm_roles_plusplus; cx.notify(); },
+            )))
             .child(
                 button(
                     "rep_ps",
@@ -1681,6 +1705,21 @@ impl TrainerApp {
                     cx.notify();
                 }),
             ))
+            .child(button("oneclick_rpp", "⬆ 一键该球员角色+全升++", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let pid = this.player_id();
+                    if pid == 0 {
+                        this.push_log("❌ 请先输入或在「内存球员库」中选择球员");
+                    } else {
+                        let patch = DirectPlayerWrite {
+                            upgrade_roles_plusplus: true,
+                            ..Default::default()
+                        };
+                        this.write_and_persist_player(pid, &patch);
+                    }
+                    cx.notify();
+                },
+            )))
             .child(
                 danger_button("restore_tdb_pl", "↩ 恢复该球员原厂数据(含风格)", has_tdb_bk).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
@@ -1719,6 +1758,7 @@ impl TrainerApp {
                 this.perm_ovr99 = false;
                 this.perm_all99 = false;
                 this.perm_rejuv = false;
+                this.perm_roles_plusplus = false;
                 cx.notify();
             })));
 
@@ -1836,6 +1876,12 @@ impl TrainerApp {
             .child(button("cm_5s", "⭐ 全队 5★花式+5★逆足", c.team_5star_all).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     this.career.team_5star_all = !this.career.team_5star_all;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_rpp", "⬆ 全队 FC IQ 角色 + 全升 ++", c.team_roles_plusplus).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_roles_plusplus = !this.career.team_roles_plusplus;
                     cx.notify();
                 },
             )))

@@ -864,6 +864,30 @@ impl TdbClient {
     }
 }
 
+pub const ROLE_FIELDS: [&str; 9] = [
+    "role1", "role2", "role3", "role4", "role5", "role6", "role7", "role8", "role9",
+];
+
+/// 将 role1..9 中全部 Role+ (1..=99) 升级为对应的 Role++ (+100)，若目标 Role++ 已存在则去重清零
+pub fn upgrade_roles_to_plusplus(roles: &[i32; 9]) -> ([i32; 9], usize) {
+    let mut out = *roles;
+    let mut upgraded = 0usize;
+    let mut existing_pp: HashSet<i32> = roles.iter().copied().filter(|&r| r >= 100).collect();
+    for slot in &mut out {
+        let v = *slot;
+        if (1..=99).contains(&v) {
+            let target = v + 100;
+            if existing_pp.insert(target) {
+                *slot = target;
+            } else {
+                *slot = 0;
+            }
+            upgraded += 1;
+        }
+    }
+    (out, upgraded)
+}
+
 #[derive(Debug, Clone)]
 pub struct TdbPlayer {
     pub row_index: usize,
@@ -881,6 +905,7 @@ pub struct TdbPlayer {
     pub injury: i32,      // 0 = 健康
     pub birthdate: i32,
     pub positions: Vec<i32>,
+    pub roles: [i32; 9], // players.role1..role9 (1..99 = Role+, 101..199 = Role++)
     pub trait1: u32,
     pub trait2: u32,
     pub icontrait1: u32,
@@ -894,6 +919,14 @@ impl TdbPlayer {
 
     pub fn playstyle_plus_bits(&self) -> Vec<u32> {
         decode_masks(self.icontrait1, self.icontrait2)
+    }
+
+    pub fn role_plus_count(&self) -> usize {
+        self.roles.iter().filter(|&&r| (1..=99).contains(&r)).count()
+    }
+
+    pub fn role_plusplus_count(&self) -> usize {
+        self.roles.iter().filter(|&&r| r >= 100).count()
     }
 }
 
@@ -922,6 +955,8 @@ pub struct PlayerFieldSnapshot {
     pub birthdate: i32,
     #[serde(default)]
     pub positions: Vec<i32>,
+    #[serde(default)]
+    pub roles: Vec<i32>,
     #[serde(default)]
     pub trait1: u32,
     #[serde(default)]
@@ -1052,6 +1087,7 @@ pub struct DirectPlayerWrite {
     pub heal_and_clear_cards: bool,
     pub add_birthdate_days: Option<i32>,
     pub positions: Option<(Vec<i32>, bool)>, // (pos_ids, append_mode)
+    pub upgrade_roles_plusplus: bool,        // 将 role1..9 中全部 Role+ (1..99) 升级为 Role++ (+100)
     pub playstyles: Option<Vec<u32>>,
     pub playstyles_plus: Option<Vec<u32>>,
     pub replace_playstyles: bool,
@@ -1063,6 +1099,7 @@ pub struct CareerBatchWrite {
     pub team_max_form_and_heal: bool, // 全队状态 Form=5 + 治愈伤病 + 清红黄牌
     pub team_anti_aging: bool,        // 老将防衰退 (年轻5岁 + 潜力不低于总评)
     pub team_5star_all: bool,         // 全队 5★花式 + 5★逆足
+    pub team_roles_plusplus: bool,    // 全队 FC IQ 角色熟练度 + 一键全升 ++ (role1..9)
     pub team_potential_99: bool,      // 全队潜力 99
     pub team_all_99: bool,            // 全队总评 + 全部 34 项能力 99
     pub team_apply_playstyles: bool,  // 全队批量加上已选 PlayStyles / PlayStyle+
@@ -1257,6 +1294,7 @@ impl PlayerCatalog {
         let f_it1 = pt.field(&db.playstyle_plus_field).ok();
         let f_it2 = pt.field(&db.playstyle_plus_field2).ok();
         let f_pos: Vec<Option<&TdbField>> = db.position_fields.iter().map(|pf| pt.field(pf).ok()).collect();
+        let f_roles: [Option<&TdbField>; 9] = std::array::from_fn(|i| pt.field(ROLE_FIELDS[i]).ok());
 
         let mut players = Vec::with_capacity(pt.total_records);
         for row in 0..pt.total_records {
@@ -1322,6 +1360,11 @@ impl PlayerCatalog {
                     }
                 }
             }
+            let roles: [i32; 9] = std::array::from_fn(|i| {
+                f_roles[i]
+                    .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f))
+                    .unwrap_or(0)
+            });
 
             let search_key = format!("{} {} {}", full_name.to_lowercase(), team_name.to_lowercase(), pid_u);
             players.push(TdbPlayer {
@@ -1340,6 +1383,7 @@ impl PlayerCatalog {
                 injury,
                 birthdate,
                 positions,
+                roles,
                 trait1,
                 trait2,
                 icontrait1,
@@ -1421,6 +1465,7 @@ impl PlayerCatalog {
                 }
             }
         }
+        let roles: Vec<i32> = ROLE_FIELDS.iter().map(|&fname| read_p(fname, 0)).collect();
 
         let mut attrs = Vec::with_capacity(ALL_34_PLAYER_ATTRS.len());
         for &attr in ALL_34_PLAYER_ATTRS {
@@ -1452,6 +1497,7 @@ impl PlayerCatalog {
             weak_foot: read_p("weakfootabilitytypecode", pl.weak_foot),
             birthdate: read_p("birthdate", pl.birthdate),
             positions,
+            roles,
             trait1: read_p(&db.playstyle_field, pl.trait1 as i32) as u32,
             trait2: read_p(&db.playstyle_field2, pl.trait2 as i32) as u32,
             icontrait1: read_p(&db.playstyle_plus_field, pl.icontrait1 as i32) as u32,
@@ -1516,6 +1562,19 @@ impl PlayerCatalog {
             }
         }
         self.players[idx].positions = snap.positions.clone();
+
+        if snap.roles.len() == ROLE_FIELDS.len() {
+            let mut restored_roles = [0i32; 9];
+            for (slot, &fname) in ROLE_FIELDS.iter().enumerate() {
+                let val = snap.roles[slot].clamp(0, 199);
+                if pt.field(fname).is_ok() {
+                    if let Ok(v) = pt.write_int_live(p, row, fname, val) {
+                        restored_roles[slot] = v;
+                    }
+                }
+            }
+            self.players[idx].roles = restored_roles;
+        }
 
         if pt.field(&db.playstyle_field).is_ok() {
             let _ = pt.write_int_live(p, row, &db.playstyle_field, snap.trait1 as i32);
@@ -1690,6 +1749,22 @@ impl PlayerCatalog {
             self.players[idx].positions = final_pos;
             changes.push(format!("位置={}个", self.players[idx].positions.len()));
         }
+        if patch.upgrade_roles_plusplus {
+            let cur = self.players[idx].roles;
+            let (upgraded_roles, cnt) = upgrade_roles_to_plusplus(&cur);
+            for (slot, &fname) in ROLE_FIELDS.iter().enumerate() {
+                if upgraded_roles[slot] != cur[slot] && pt.field(fname).is_ok() {
+                    let _ = pt.write_int_live(p, row, fname, upgraded_roles[slot]);
+                }
+            }
+            self.players[idx].roles = upgraded_roles;
+            let total_pp = self.players[idx].role_plusplus_count();
+            if cnt > 0 {
+                changes.push(format!("FC IQ角色+→++({cnt}个已升级，现共{total_pp}个++)"));
+            } else {
+                changes.push(format!("FC IQ角色已全++(共{total_pp}个++)"));
+            }
+        }
         if let Some(ref bits) = patch.playstyles {
             let (m1, m2) = split_masks(bits);
             let n1 = if patch.replace_playstyles { m1 } else { self.players[idx].trait1 | m1 };
@@ -1789,6 +1864,7 @@ impl PlayerCatalog {
         let need_squad = batch.team_max_form_and_heal
             || batch.team_anti_aging
             || batch.team_5star_all
+            || batch.team_roles_plusplus
             || batch.team_potential_99
             || batch.team_all_99
             || batch.team_apply_playstyles;
@@ -1808,6 +1884,7 @@ impl PlayerCatalog {
             let db = &cfg.database;
             let (m1, m2) = split_masks(playstyles);
             let (p1, p2) = split_masks(playstyles_plus);
+            let mut team_roles_upgraded = 0usize;
 
             for &idx in &indices {
                 let row = self.players[idx].row_index;
@@ -1849,6 +1926,19 @@ impl PlayerCatalog {
                     }
                     if let Ok(v) = self.players_table.write_int_live(p, row, "weakfootabilitytypecode", 5) {
                         self.players[idx].weak_foot = v;
+                    }
+                }
+                if batch.team_roles_plusplus {
+                    let cur = self.players[idx].roles;
+                    let (upgraded_roles, cnt) = upgrade_roles_to_plusplus(&cur);
+                    if cnt > 0 {
+                        for (slot, &fname) in ROLE_FIELDS.iter().enumerate() {
+                            if upgraded_roles[slot] != cur[slot] && self.players_table.field(fname).is_ok() {
+                                let _ = self.players_table.write_int_live(p, row, fname, upgraded_roles[slot]);
+                            }
+                        }
+                        self.players[idx].roles = upgraded_roles;
+                        team_roles_upgraded += cnt;
                     }
                 }
                 if batch.team_potential_99 {
@@ -1907,7 +1997,15 @@ impl PlayerCatalog {
                     live_note = " | ⚠️ 未检测到实时生涯管理器(请确认已进入生涯模式主界面)".into();
                 }
             }
-            summary.push(format!("{team_name} 全队 {} 人已直接写入内存{live_note}", indices.len()));
+            let roles_note = if batch.team_roles_plusplus {
+                format!(" | 角色+→++已升级={team_roles_upgraded}项")
+            } else {
+                String::new()
+            };
+            summary.push(format!(
+                "{team_name} 全队 {} 人已直接写入内存{roles_note}{live_note}",
+                indices.len()
+            ));
         }
 
         // 2. 青训学院全员潜力 99 (career_youthplayers + players)
