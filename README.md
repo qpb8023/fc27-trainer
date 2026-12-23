@@ -1,5 +1,9 @@
 # EA SPORTS FC 27 独立单机修改器 (Rust + GPUI)
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
 > 🤖 **本项目使用 [Google Antigravity (AGY)](https://antigravity.google/) 辅助逆向与开发**。
 >
 > ⚠️ **仅限离线单机模式使用**（开球 / 经理生涯 / 球员生涯）。严禁在 Ultimate Team 等任何联网模式中使用。
