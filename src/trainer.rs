@@ -96,8 +96,12 @@ pub struct Trainer {
     worker_thread: Option<JoinHandle<()>>,
     // 裁判无规则模式备份
     rules_backup: Option<RulesBackup>,
-    // 我方全员 99 属性备份: pdata_addr -> 原始 34 项 i32
-    attr_backup: HashMap<usize, [i32; 34]>,
+    // 我方全员 99 属性备份: (pdata_addr, fatigue_addr) -> (原始 34 项 i32, 原始 34 项 f32)
+    attr_backup: HashMap<usize, (usize, [i32; 34], [f32; 34])>,
+    // 对手 0 体力时临时降速备份: fatigue_addr -> 原始运动属性 (accel/sprint/agility/balance/reactions/stamina)
+    opp_athletic_backup: Arc<Mutex<HashMap<usize, [f32; 6]>>>,
+    // DisableFatigueOnControlledPlayer (p20+0x101) 原始值备份
+    ctrl_fatigue_flag_backup: Option<(usize, u8)>,
     // 我方全员 5★ 花式备份: (pdata_addr, sync_addr) -> orig
     skill_backup: Vec<(usize, Option<usize>, i32)>,
     // Cat 1 进阶玩法状态追踪
@@ -128,6 +132,8 @@ impl Trainer {
             worker_thread: None,
             rules_backup: None,
             attr_backup: HashMap::new(),
+            opp_athletic_backup: Arc::new(Mutex::new(HashMap::new())),
+            ctrl_fatigue_flag_backup: None,
             skill_backup: Vec::new(),
             no_kick_error: false,
             force_shot_side: -2,
@@ -171,6 +177,8 @@ impl Trainer {
         let _ = self.set_golden_goal(false, false);
         let _ = self.set_goal_value(1, 1);
         let _ = self.set_camera_lookat(None);
+        let _ = self.set_infinite_stamina(false);
+        let _ = self.set_opp_zero_stamina(false);
         self.our_stamina_flag.store(false, Ordering::Relaxed);
         self.opp_drain_flag.store(false, Ordering::Relaxed);
         self.stop_worker();
@@ -210,6 +218,7 @@ impl Trainer {
         let mode = self.team_mode.clone();
         let our_flag = self.our_stamina_flag.clone();
         let opp_flag = self.opp_drain_flag.clone();
+        let opp_bk = self.opp_athletic_backup.clone();
         let stop = self.worker_stop.clone();
         stop.store(false, Ordering::Relaxed);
         self.worker_thread = Some(std::thread::spawn(move || {
@@ -218,7 +227,7 @@ impl Trainer {
                 let opp = opp_flag.load(Ordering::Relaxed);
                 if our || opp {
                     let m = mode.lock().clone();
-                    let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp);
+                    let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp, &opp_bk);
                 }
                 std::thread::sleep(Duration::from_millis(scfg.interval_ms));
             }
@@ -256,6 +265,10 @@ impl Trainer {
             let addr = (p.aob_scan(&c.signature)? as i64 + c.offset) as usize;
             let mut original = vec![0u8; patch.len()];
             p.read_bytes(addr, &mut original)?;
+            // 若上次残留已打补丁的 0xEB，解冻时应恢复原始 je (0x74)
+            if original == patch && patch == [0xEB] {
+                original = vec![0x74];
+            }
             p.patch_code(addr, &patch)?;
             self.timer_patch = Some(TimerPatch { addr, original });
         } else if let Some(tp) = self.timer_patch.take() {
@@ -314,7 +327,11 @@ impl Trainer {
     }
 
     // ============================================================
-    // 5. 实时比分修改 (0x119C540: score_tbl + team*0x238F8 + 0x22D74)
+    // 5. 实时比分修改:
+    //    - 0x21470dc -> 0x6aee650 -> FrameData HUD 实时比分牌读取 tbl + team*0x238F8 + 0x226B0
+    //    - 0x119C540 MatchRules::GetTeamScore 读取 tbl + team*0x238F8 + 0x22D74
+    //    - 0x2257512 每次统计刷新时会把队员数组 (*(tbl+0x10))[i] 的 +0xA0 / +0x3DC 求和写回以上两处
+    //    因此必须四处同步写入，HUD 比分牌与终场比分才能立即生效且不被回写！
     // ============================================================
     pub fn adjust_score(&self, team: u32, delta: i32) -> Result<String> {
         if team > 1 {
@@ -323,12 +340,76 @@ impl Trainer {
         let p = self.proc()?;
         let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
         let score_tbl = get_score_table(&p, rules)?;
-        let slot = score_tbl + team as usize * 0x238F8 + 0x22D74;
-        let cur: i32 = p.read(slot)?;
-        let next = (cur + delta).max(0);
-        p.write::<i32>(slot, next)?;
+        let team_base = score_tbl + team as usize * 0x238F8;
+        let slot_total = team_base + 0x226B0;
+        let slot_weighted = team_base + 0x22D74;
+        let cur_total: i32 = p.read(slot_total)?;
+        let cur_weighted: i32 = p.read(slot_weighted).unwrap_or(cur_total);
+        let actual_delta = if delta < 0 {
+            delta.max(-cur_total)
+        } else {
+            delta
+        };
+        if actual_delta == 0 {
+            let side = if team == 0 { "主队" } else { "客队" };
+            return Ok(format!("{side}比分已为 0"));
+        }
+        let next_total = (cur_total + actual_delta).max(0);
+        let next_weighted = (cur_weighted + actual_delta).max(0);
+        p.write::<i32>(slot_total, next_total)?;
+        p.write::<i32>(slot_weighted, next_weighted)?;
+
+        // 同步修改队员进球统计，防止 0x2257512 重新汇总时把比分覆盖回去
+        if let (Ok(arr), Ok(cnt)) = (p.read::<u64>(team_base + 0x10), p.read::<i32>(team_base + 0x30)) {
+            if is_valid_ptr(arr) && cnt > 0 && cnt <= 32 {
+                if actual_delta > 0 {
+                    // 加分：记在首位有效场上队员（优先非门将 idx=10 或 1，否则 0）
+                    let mut target_ep = 0usize;
+                    for &idx in &[10i32, 9, 8, 1, 0] {
+                        if idx < cnt {
+                            if let Ok(ep) = p.read::<u64>(arr as usize + idx as usize * 8) {
+                                if is_valid_ptr(ep) {
+                                    target_ep = ep as usize;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if target_ep != 0 {
+                        if let Ok(v) = p.read::<i32>(target_ep + 0xA0) {
+                            let _ = p.write::<i32>(target_ep + 0xA0, v + actual_delta);
+                        }
+                        if let Ok(v) = p.read::<i32>(target_ep + 0x3DC) {
+                            let _ = p.write::<i32>(target_ep + 0x3DC, v + actual_delta);
+                        }
+                    }
+                } else {
+                    // 减分：从已有进球的队员中依次扣减
+                    let mut rem = -actual_delta;
+                    for i in 0..cnt as usize {
+                        if rem <= 0 {
+                            break;
+                        }
+                        let Ok(ep) = p.read::<u64>(arr as usize + i * 8) else { continue };
+                        if !is_valid_ptr(ep) {
+                            continue;
+                        }
+                        let cur_a0 = p.read::<i32>(ep as usize + 0xA0).unwrap_or(0);
+                        let cur_dc = p.read::<i32>(ep as usize + 0x3DC).unwrap_or(0);
+                        let avail = cur_a0.max(cur_dc);
+                        if avail > 0 {
+                            let take = rem.min(avail);
+                            let _ = p.write::<i32>(ep as usize + 0xA0, (cur_a0 - take).max(0));
+                            let _ = p.write::<i32>(ep as usize + 0x3DC, (cur_dc - take).max(0));
+                            rem -= take;
+                        }
+                    }
+                }
+            }
+        }
+
         let side = if team == 0 { "主队" } else { "客队" };
-        Ok(format!("{side}常规进球数已修改: {cur} → {next}"))
+        Ok(format!("{side}比分已实时修改: {cur_total} → {next_total}"))
     }
 
     // ============================================================
@@ -342,11 +423,20 @@ impl Trainer {
         if on {
             self.proc()?;
             self.our_stamina_flag.store(true, Ordering::Relaxed);
+            self.sync_ctrl_fatigue_flag();
             self.ensure_worker()?;
             // 立即生效一次，不用等下个轮询周期
             if let Some(p) = &self.proc {
                 let m = self.team_mode.lock().clone();
-                let _ = apply_stamina_tick(p, self.gameplay_ptr_addr, &self.cfg.stamina, &m, true, self.opp_zero_stamina());
+                let _ = apply_stamina_tick(
+                    p,
+                    self.gameplay_ptr_addr,
+                    &self.cfg.stamina,
+                    &m,
+                    true,
+                    self.opp_zero_stamina(),
+                    &self.opp_athletic_backup,
+                );
             }
         } else {
             self.our_stamina_flag.store(false, Ordering::Relaxed);
@@ -355,6 +445,7 @@ impl Trainer {
                 let m = self.team_mode.lock().clone();
                 let _ = clear_disable_fatigue_flag(p, self.gameplay_ptr_addr, &self.cfg.stamina, &m);
             }
+            self.sync_ctrl_fatigue_flag();
         }
         Ok(())
     }
@@ -365,13 +456,47 @@ impl Trainer {
 
     pub fn set_opp_zero_stamina(&mut self, on: bool) -> Result<()> {
         if on {
-            self.proc()?;
+            let p = self.proc()?;
             self.opp_drain_flag.store(true, Ordering::Relaxed);
+            self.sync_ctrl_fatigue_flag();
             self.ensure_worker()?;
+            let m = self.team_mode.lock().clone();
+            let _ = apply_stamina_tick(
+                &p,
+                self.gameplay_ptr_addr,
+                &self.cfg.stamina,
+                &m,
+                self.infinite_stamina(),
+                true,
+                &self.opp_athletic_backup,
+            );
         } else {
             self.opp_drain_flag.store(false, Ordering::Relaxed);
+            if let Some(p) = &self.proc {
+                restore_opp_athletic_backup(p, &self.opp_athletic_backup);
+            }
+            self.sync_ctrl_fatigue_flag();
         }
         Ok(())
+    }
+
+    /// 只要开启我方无限体力或对手 0 体力，就临时关闭竞技模式的 DisableFatigueOnControlledPlayer (p20+0x101)，
+    /// 避免对手持球/防守球员靠系统开关免疫体力惩罚；两者都关闭时恢复原值。
+    fn sync_ctrl_fatigue_flag(&mut self) {
+        let need_off = self.infinite_stamina() || self.opp_zero_stamina();
+        let Some(p) = &self.proc else { return };
+        if need_off {
+            if self.ctrl_fatigue_flag_backup.is_none() {
+                if let Some(flag_addr) = resolve_disable_ctrl_fatigue_flag(p) {
+                    if let Ok(orig) = p.read::<u8>(flag_addr) {
+                        let _ = p.write::<u8>(flag_addr, 0);
+                        self.ctrl_fatigue_flag_backup = Some((flag_addr, orig));
+                    }
+                }
+            }
+        } else if let Some((flag_addr, orig)) = self.ctrl_fatigue_flag_backup.take() {
+            let _ = p.write::<u8>(flag_addr, orig);
+        }
     }
 
     pub fn set_fatigue_multiplier(&self, mult: f32) -> Result<String> {
@@ -421,7 +546,9 @@ impl Trainer {
     }
 
     // ============================================================
-    // 8. 比赛内我方全员 99 全属性 (PlayerFatigue+0x18 -> +0xF4, 34 项)
+    // 8. 比赛内我方全员 99 全属性
+    //    同时写入 pdata+0xF4 (34 项 i32) 与 PlayerFatigue+0x678/+0x120 (34 项归一化 f32，
+    //    0x19C8C55 每帧从 +0x678 复制到实时生效区 +0x120)
     // ============================================================
     pub fn our_team_99(&self) -> bool {
         !self.attr_backup.is_empty()
@@ -431,9 +558,11 @@ impl Trainer {
         let p = self.proc()?;
         if !on {
             let mut restored = 0usize;
-            for (pdata, orig) in self.attr_backup.drain() {
-                for (i, &v) in orig.iter().enumerate() {
-                    let _ = p.write::<i32>(pdata + 0xF4 + i * 4, v);
+            for (pdata, (fatigue, orig_i, orig_f)) in self.attr_backup.drain() {
+                for i in 0..34 {
+                    let _ = p.write::<i32>(pdata + 0xF4 + i * 4, orig_i[i]);
+                    let _ = p.write::<f32>(fatigue + 0x678 + i * 4, orig_f[i]);
+                    let _ = p.write::<f32>(fatigue + 0x120 + i * 4, orig_f[i]);
                 }
                 restored += 1;
             }
@@ -448,23 +577,28 @@ impl Trainer {
             if self.attr_backup.contains_key(&pl.pdata) {
                 continue;
             }
-            let mut orig = [0i32; 34];
+            let mut orig_i = [0i32; 34];
+            let mut orig_f = [0f32; 34];
             let mut ok = true;
             for i in 0..34 {
                 let v: i32 = p.read(pl.pdata + 0xF4 + i * 4).unwrap_or(-1);
-                if !(0..=120).contains(&v) {
+                let fv: f32 = p.read(pl.fatigue + 0x678 + i * 4).unwrap_or(-1.0);
+                if !(0..=120).contains(&v) || !(0.0..=1.2).contains(&fv) {
                     ok = false;
                     break;
                 }
-                orig[i] = v;
+                orig_i[i] = v;
+                orig_f[i] = fv;
             }
             if !ok {
                 continue;
             }
             for i in 0..34 {
                 let _ = p.write::<i32>(pl.pdata + 0xF4 + i * 4, 99);
+                let _ = p.write::<f32>(pl.fatigue + 0x678 + i * 4, 0.99);
+                let _ = p.write::<f32>(pl.fatigue + 0x120 + i * 4, 0.99);
             }
-            self.attr_backup.insert(pl.pdata, orig);
+            self.attr_backup.insert(pl.pdata, (pl.fatigue, orig_i, orig_f));
             count += 1;
         }
         Ok(format!("已将我方 {count} 名场上球员全部 34 项属性拉满 99"))
@@ -949,16 +1083,42 @@ fn get_score_table(p: &GameProcess, rules: usize) -> Result<usize> {
 }
 
 fn read_team_score(p: &GameProcess, score_tbl: usize, team: u32) -> i32 {
+    // 0x21470dc / 0x6aee650 / HUD ScoreClock 使用 [team + 0x226B0] + [opp + 0x226B8]
     let opp = if team == 0 { 1 } else { 0 };
-    let own_goals: i32 = p.read(score_tbl + opp as usize * 0x238F8 + 0x226B8).unwrap_or(0);
-    let mut sum = own_goals;
-    let base = score_tbl + team as usize * 0x238F8 + 0x22D74;
-    for i in 0..6usize {
-        let cnt: i32 = p.read(base + i * 4).unwrap_or(0);
-        let weight = if i == 0 { 1 } else { (i + 1) as i32 };
-        sum += cnt.saturating_mul(weight);
+    let goals: i32 = p.read(score_tbl + team as usize * 0x238F8 + 0x226B0).unwrap_or(0);
+    let opp_own_goals: i32 = p.read(score_tbl + opp as usize * 0x238F8 + 0x226B8).unwrap_or(0);
+    goals.saturating_add(opp_own_goals)
+}
+
+/// 定位 FC 27 全局调优开关 `DisableFatigueOnControlledPlayer` (0x19C8C57: [0xC377010] -> [0] -> [+8] -> [+0x168]&~4 -> [+0x20]&~4 -> +0x101)
+fn resolve_disable_ctrl_fatigue_flag(p: &GameProcess) -> Option<usize> {
+    let g = p.read::<u64>(p.module_base + 0xC377010).ok().filter(|&v| is_valid_ptr(v))?;
+    let p1 = p.read::<u64>(g as usize).ok().filter(|&v| is_valid_ptr(v))?;
+    let p2 = p.read::<u64>(p1 as usize + 0x08).ok().filter(|&v| is_valid_ptr(v))?;
+    let p168 = p.read::<u64>(p2 as usize + 0x168).ok()? & !4;
+    if !is_valid_ptr(p168) {
+        return None;
     }
-    sum
+    let p20 = p.read::<u64>(p168 as usize + 0x20).ok()? & !4;
+    if !is_valid_ptr(p20) {
+        return None;
+    }
+    Some(p20 as usize + 0x101)
+}
+
+/// 参与对手 0 体力体能衰减的 6 项运动属性索引 (对应 PlayerFatigue + 0x678 / +0x120)
+const OPP_ATHLETIC_IDX: [usize; 6] = [0, 1, 14, 15, 16, 26]; // accel, sprint, agility, balance, reactions, stamina
+
+fn restore_opp_athletic_backup(p: &GameProcess, bk_arc: &Arc<Mutex<HashMap<usize, [f32; 6]>>>) {
+    let mut bk = bk_arc.lock();
+    for (fatigue, orig) in bk.drain() {
+        for (k, &idx) in OPP_ATHLETIC_IDX.iter().enumerate() {
+            let _ = p.write::<f32>(fatigue + 0x678 + idx * 4, orig[k]);
+            let _ = p.write::<f32>(fatigue + 0x120 + idx * 4, orig[k]);
+        }
+        let _ = p.write::<f32>(fatigue + 0x230, 0.0);
+        let _ = p.write::<u8>(fatigue + 0x249, 0);
+    }
 }
 
 fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
@@ -1078,6 +1238,7 @@ fn apply_stamina_tick(
     mode: &str,
     refill_our: bool,
     drain_opp: bool,
+    opp_bk_arc: &Arc<Mutex<HashMap<usize, [f32; 6]>>>,
 ) -> Result<()> {
     let mg = get_match_gameplay(p, mg_ptr_addr)?;
     let clock = get_match_clock(p, mg_ptr_addr)? as u64;
@@ -1092,16 +1253,45 @@ fn apply_stamina_tick(
                 let _ = p.write::<u8>(pl.fatigue + 0xB4, 1);
                 let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 0.0);
                 let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 0.0);
+                let _ = p.write::<f32>(pl.fatigue + 0x230, 0.0);
+                let _ = p.write::<u8>(pl.fatigue + 0x249, 0);
             }
         }
     }
     if drain_opp && !our_teams.is_empty() {
+        let mut bk = opp_bk_arc.lock();
         for t in 0..2u32 {
             if !our_teams.contains(&t) {
                 for pl in collect_team_players(p, player_mgr, clock, t, cfg) {
                     let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
-                    let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 1.0);
-                    let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.0);
+                    // lt=0.99, st=1.00 让 HUD 体力条归零且满足 0x14490CC (st > lt+(1-lt)*c) 触发极度疲劳 IsVeryTired=1
+                    let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 0.99);
+                    let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.00);
+                    let _ = p.write::<u8>(pl.fatigue + 0x249, 1);
+                    // 0x1163973: 冲刺速度疲劳惩罚 (+0x230 = 1.0 压到引擎最低冲刺速度)
+                    let _ = p.write::<f32>(pl.fatigue + 0x230, 1.0);
+                    // 同步压低对手 6 项运动属性浮点 (0x19C8C55 每帧从 +0x678 复制到 +0x120)，确保竞技模式下对手真正跑不动
+                    if !bk.contains_key(&pl.fatigue) {
+                        let mut orig = [0.0f32; 6];
+                        let mut valid = true;
+                        for (k, &idx) in OPP_ATHLETIC_IDX.iter().enumerate() {
+                            let fv: f32 = p.read(pl.fatigue + 0x678 + idx * 4).unwrap_or(-1.0);
+                            if !(0.0..=1.2).contains(&fv) {
+                                valid = false;
+                                break;
+                            }
+                            orig[k] = fv;
+                        }
+                        if valid {
+                            bk.insert(pl.fatigue, orig);
+                        }
+                    }
+                    if bk.contains_key(&pl.fatigue) {
+                        for &idx in &OPP_ATHLETIC_IDX {
+                            let _ = p.write::<f32>(pl.fatigue + 0x678 + idx * 4, 0.15);
+                            let _ = p.write::<f32>(pl.fatigue + 0x120 + idx * 4, 0.15);
+                        }
+                    }
                 }
             }
         }
