@@ -746,6 +746,7 @@ impl PlayerCatalog {
         })
     }
 
+    #[allow(dead_code)]
     pub fn search(&self, query: &str, limit: usize) -> Vec<usize> {
         let terms: Vec<String> = query
             .split_whitespace()

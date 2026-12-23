@@ -343,8 +343,18 @@ impl Trainer {
             self.proc()?;
             self.our_stamina_flag.store(true, Ordering::Relaxed);
             self.ensure_worker()?;
+            // 立即生效一次，不用等下个轮询周期
+            if let Some(p) = &self.proc {
+                let m = self.team_mode.lock().clone();
+                let _ = apply_stamina_tick(p, self.gameplay_ptr_addr, &self.cfg.stamina, &m, true, self.opp_zero_stamina());
+            }
         } else {
             self.our_stamina_flag.store(false, Ordering::Relaxed);
+            // 关闭无限体力时恢复引擎原生的 m_bDisableFatigue (+0xB4 = 0)
+            if let Some(p) = &self.proc {
+                let m = self.team_mode.lock().clone();
+                let _ = clear_disable_fatigue_flag(p, self.gameplay_ptr_addr, &self.cfg.stamina, &m);
+            }
         }
         Ok(())
     }
@@ -1006,14 +1016,15 @@ fn collect_team_players(
         if !is_valid_ptr(player) {
             continue;
         }
-        if let Ok(pclk) = p.read::<u64>(player as usize + cfg.player_clock_off as usize) {
-            if pclk != match_clock {
-                continue;
-            }
-        }
         let Ok(fatigue) = p.read::<u64>(player as usize + cfg.player_fatigue_off as usize) else { continue };
         if !is_valid_ptr(fatigue) {
             continue;
+        }
+        // 已在 PlayerFatigue::Update (0x1448C4A) 验证：MatchClock 位于 PlayerFatigue + 0x08
+        if let Ok(fclk) = p.read::<u64>(fatigue as usize + 0x08) {
+            if fclk != match_clock {
+                continue;
+            }
         }
         let lt: f32 = p.read(fatigue as usize + cfg.long_fatigue_off as usize).unwrap_or(-1.0);
         let st: f32 = p.read(fatigue as usize + cfg.short_fatigue_off as usize).unwrap_or(-1.0);
@@ -1080,6 +1091,10 @@ fn apply_stamina_tick(
     if refill_our {
         for &t in &our_teams {
             for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+                // 0x116354B: 清除生涯赛前疲劳底线 (pdata+0x14)
+                let _ = p.write::<i32>(pl.pdata + 0x14, 0);
+                // 0x1163564: 开启引擎原生禁用体力消耗开关 (PlayerFatigue+0xB4 = 1)
+                let _ = p.write::<u8>(pl.fatigue + 0xB4, 1);
                 let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 0.0);
                 let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 0.0);
             }
@@ -1089,10 +1104,33 @@ fn apply_stamina_tick(
         for t in 0..2u32 {
             if !our_teams.contains(&t) {
                 for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+                    let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
                     let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 1.0);
                     let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.0);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn clear_disable_fatigue_flag(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<()> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let clock: u64 = p.read(gp + 0x58)?;
+    if !is_valid_ptr(clock) {
+        return Ok(());
+    }
+    let p0: u64 = p.read(gp)?;
+    if !is_valid_ptr(p0) {
+        return Ok(());
+    }
+    let player_mgr: u64 = p.read(p0 as usize)?;
+    if !is_valid_ptr(player_mgr) {
+        return Ok(());
+    }
+    for t in detect_target_teams(p, player_mgr as usize, cfg, mode) {
+        for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+            let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
         }
     }
     Ok(())

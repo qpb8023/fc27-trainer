@@ -66,6 +66,7 @@ pub struct StaminaCfg {
     pub teams_array_offset: u64,
     pub team_users_offset: u64,
     pub player_fatigue_off: u64,
+    #[allow(dead_code)]
     pub player_clock_off: u64,
     pub long_fatigue_off: u64,
     pub short_fatigue_off: u64,
