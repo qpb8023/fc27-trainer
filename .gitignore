@@ -5,4 +5,5 @@
 
 # Scan/temp files
 scan_state.json
+fc27_player_edits.toml
 *.log

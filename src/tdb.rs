@@ -21,7 +21,9 @@
 use crate::config::{Config, ALL_34_PLAYER_ATTRS};
 use crate::process::GameProcess;
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 /// 标准 IEEE CRC32 (0xEDB88320)，FC27.exe 0xAEFC7C 精确实现：
 /// init = 0, 无最终取反，每字节先 `b & 0xDF` 再查表
@@ -434,6 +436,134 @@ fn decode_masks(m1: u32, m2: u32) -> Vec<u32> {
     out
 }
 
+/// 单个球员在 TDB 中的完整可编辑字段快照 (同时用于保存原厂备份与修改后配置)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerFieldSnapshot {
+    pub overall: i32,
+    pub potential: i32,
+    pub skill_moves: i32,
+    pub weak_foot: i32,
+    pub birthdate: i32,
+    #[serde(default)]
+    pub positions: Vec<i32>,
+    #[serde(default)]
+    pub trait1: u32,
+    #[serde(default)]
+    pub trait2: u32,
+    #[serde(default)]
+    pub icontrait1: u32,
+    #[serde(default)]
+    pub icontrait2: u32,
+    #[serde(default)]
+    pub form: Option<i32>,
+    #[serde(default)]
+    pub injury: Option<i32>,
+    #[serde(default)]
+    pub reds: Option<i32>,
+    #[serde(default)]
+    pub yellows: Option<i32>,
+    /// 与 ALL_34_PLAYER_ATTRS 顺序一一对应 (34 项能力值)
+    #[serde(default)]
+    pub attrs: Vec<i32>,
+}
+
+/// 单个球员的持久化修改记录 (保留首次修改前的 original 原厂快照 + 最新 modified 快照)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlayerEdit {
+    pub player_id: u32,
+    pub name: String,
+    pub team_name: String,
+    pub original: PlayerFieldSnapshot,
+    pub modified: PlayerFieldSnapshot,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 持久化配置文件 (保存于 fc27_trainer.exe 同目录 fc27_player_edits.toml)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedEditsFile {
+    #[serde(default = "default_true")]
+    pub auto_reapply: bool,
+    #[serde(default)]
+    pub players: Vec<SavedPlayerEdit>,
+}
+
+impl Default for SavedEditsFile {
+    fn default() -> Self {
+        Self {
+            auto_reapply: true,
+            players: Vec::new(),
+        }
+    }
+}
+
+impl SavedEditsFile {
+    pub fn file_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("fc27_player_edits.toml");
+            }
+        }
+        PathBuf::from("fc27_player_edits.toml")
+    }
+
+    pub fn load_from_disk() -> Self {
+        let p = Self::file_path();
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Ok(parsed) = toml::from_str::<Self>(&text) {
+                return parsed;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save_to_disk(&self) -> Result<PathBuf> {
+        let p = Self::file_path();
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(&p, text)?;
+        Ok(p)
+    }
+
+    pub fn find(&self, player_id: u32) -> Option<&SavedPlayerEdit> {
+        self.players.iter().find(|e| e.player_id == player_id)
+    }
+
+    pub fn contains(&self, player_id: u32) -> bool {
+        self.players.iter().any(|e| e.player_id == player_id)
+    }
+
+    /// 写入或更新某球员记录；若已存在则永远保留首次修改前的 original 原厂快照
+    pub fn upsert(
+        &mut self,
+        player_id: u32,
+        name: String,
+        team_name: String,
+        original_if_new: Option<PlayerFieldSnapshot>,
+        modified: PlayerFieldSnapshot,
+    ) {
+        if let Some(existing) = self.players.iter_mut().find(|e| e.player_id == player_id) {
+            existing.name = name;
+            existing.team_name = team_name;
+            existing.modified = modified;
+        } else if let Some(original) = original_if_new {
+            self.players.push(SavedPlayerEdit {
+                player_id,
+                name,
+                team_name,
+                original,
+                modified,
+            });
+        }
+    }
+
+    pub fn remove(&mut self, player_id: u32) -> Option<SavedPlayerEdit> {
+        let pos = self.players.iter().position(|e| e.player_id == player_id)?;
+        Some(self.players.remove(pos))
+    }
+}
+
 /// 单人内存直改补丁
 #[derive(Debug, Clone, Default)]
 pub struct DirectPlayerWrite {
@@ -779,6 +909,184 @@ impl PlayerCatalog {
     /// 检查某球员是否已有修改前备份
     pub fn has_player_backup(&self, player_id: u32) -> bool {
         self.player_backups.contains_key(&player_id)
+    }
+
+    /// 读取单个球员当前的完整 TDB 字段快照 (用于首次修改前留存原厂备份 & 修改后持久化)
+    pub fn capture_player_snapshot(
+        &self,
+        p: &GameProcess,
+        cfg: &Config,
+        player_id: u32,
+    ) -> Result<(String, String, PlayerFieldSnapshot)> {
+        let idx = self
+            .players
+            .iter()
+            .position(|pl| pl.player_id == player_id)
+            .ok_or_else(|| anyhow!("内存球员库中找不到 player_id={player_id}"))?;
+        let pl = &self.players[idx];
+        let pt = &self.players_table;
+        let db = &cfg.database;
+
+        let mut pbuf = vec![0u8; pt.record_size + 8];
+        p.read_bytes(pt.record_buf_addr + pl.row_index * pt.record_size, &mut pbuf[..pt.record_size])?;
+
+        let read_p = |fname: &str, default: i32| -> i32 {
+            pt.field(fname)
+                .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, 0, f))
+                .unwrap_or(default)
+        };
+
+        let mut positions = Vec::new();
+        for fname in &db.position_fields {
+            if let Ok(f) = pt.field(fname) {
+                let v = TdbTable::get_int_local(&pbuf, pt.record_size, 0, f);
+                if (0..=28).contains(&v) && !positions.contains(&v) {
+                    positions.push(v);
+                }
+            }
+        }
+
+        let mut attrs = Vec::with_capacity(ALL_34_PLAYER_ATTRS.len());
+        for &attr in ALL_34_PLAYER_ATTRS {
+            attrs.push(read_p(attr, 50));
+        }
+
+        let (mut form, mut injury, mut reds, mut yellows) = (None, None, None, None);
+        if let (Some(lt), Some(lrow)) = (&self.links_table, pl.link_row) {
+            let mut lbuf = vec![0u8; lt.record_size + 8];
+            if p.read_bytes(lt.record_buf_addr + lrow * lt.record_size, &mut lbuf[..lt.record_size])
+                .is_ok()
+            {
+                let read_l = |fname: &str| -> Option<i32> {
+                    lt.field(fname)
+                        .ok()
+                        .map(|f| TdbTable::get_int_local(&lbuf, lt.record_size, 0, f))
+                };
+                form = read_l("form");
+                injury = read_l("injury");
+                reds = read_l("reds");
+                yellows = read_l("yellows");
+            }
+        }
+
+        let snap = PlayerFieldSnapshot {
+            overall: read_p("overallrating", pl.overall),
+            potential: read_p("potential", pl.potential),
+            skill_moves: read_p("skillmoves", pl.skill_moves),
+            weak_foot: read_p("weakfootabilitytypecode", pl.weak_foot),
+            birthdate: read_p("birthdate", pl.birthdate),
+            positions,
+            trait1: read_p(&db.playstyle_field, pl.trait1 as i32) as u32,
+            trait2: read_p(&db.playstyle_field2, pl.trait2 as i32) as u32,
+            icontrait1: read_p(&db.playstyle_plus_field, pl.icontrait1 as i32) as u32,
+            icontrait2: read_p(&db.playstyle_plus_field2, pl.icontrait2 as i32) as u32,
+            form,
+            injury,
+            reds,
+            yellows,
+            attrs,
+        };
+        Ok((pl.name.clone(), pl.team_name.clone(), snap))
+    }
+
+    /// 将完整字段快照写回游戏内存 TDB (用于重启后重应用修改 或 还原为原厂默认数据)
+    pub fn apply_player_snapshot(
+        &mut self,
+        p: &GameProcess,
+        cfg: &Config,
+        player_id: u32,
+        snap: &PlayerFieldSnapshot,
+    ) -> Result<usize> {
+        let idx = self
+            .players
+            .iter()
+            .position(|pl| pl.player_id == player_id)
+            .ok_or_else(|| anyhow!("内存球员库中找不到 player_id={player_id}"))?;
+        let row = self.players[idx].row_index;
+        let pt = &self.players_table;
+        let db = &cfg.database;
+
+        if snap.attrs.len() == ALL_34_PLAYER_ATTRS.len() {
+            for (&attr, &val) in ALL_34_PLAYER_ATTRS.iter().zip(snap.attrs.iter()) {
+                if pt.field(attr).is_ok() {
+                    let _ = pt.write_int_live(p, row, attr, val.clamp(1, 99));
+                }
+            }
+        }
+        if pt.field("overallrating").is_ok() {
+            let v = pt.write_int_live(p, row, "overallrating", snap.overall.clamp(1, 99))?;
+            self.players[idx].overall = v;
+        }
+        if pt.field("potential").is_ok() {
+            let v = pt.write_int_live(p, row, "potential", snap.potential.clamp(1, 99))?;
+            self.players[idx].potential = v;
+        }
+        if pt.field("skillmoves").is_ok() {
+            let v = pt.write_int_live(p, row, "skillmoves", snap.skill_moves.clamp(0, 4))?;
+            self.players[idx].skill_moves = v;
+        }
+        if pt.field("weakfootabilitytypecode").is_ok() {
+            let v = pt.write_int_live(p, row, "weakfootabilitytypecode", snap.weak_foot.clamp(1, 5))?;
+            self.players[idx].weak_foot = v;
+        }
+        if snap.birthdate > 0 && pt.field("birthdate").is_ok() {
+            let v = pt.write_int_live(p, row, "birthdate", snap.birthdate)?;
+            self.players[idx].birthdate = v;
+        }
+        for (slot, fname) in db.position_fields.iter().enumerate() {
+            if pt.field(fname).is_ok() {
+                let val = snap.positions.get(slot).copied().unwrap_or(-1);
+                let _ = pt.write_int_live(p, row, fname, val);
+            }
+        }
+        self.players[idx].positions = snap.positions.clone();
+
+        if pt.field(&db.playstyle_field).is_ok() {
+            let _ = pt.write_int_live(p, row, &db.playstyle_field, snap.trait1 as i32);
+            self.players[idx].trait1 = snap.trait1;
+        }
+        if pt.field(&db.playstyle_field2).is_ok() {
+            let _ = pt.write_int_live(p, row, &db.playstyle_field2, snap.trait2 as i32);
+            self.players[idx].trait2 = snap.trait2;
+        }
+        if pt.field(&db.playstyle_plus_field).is_ok() {
+            let _ = pt.write_int_live(p, row, &db.playstyle_plus_field, snap.icontrait1 as i32);
+            self.players[idx].icontrait1 = snap.icontrait1;
+        }
+        if pt.field(&db.playstyle_plus_field2).is_ok() {
+            let _ = pt.write_int_live(p, row, &db.playstyle_plus_field2, snap.icontrait2 as i32);
+            self.players[idx].icontrait2 = snap.icontrait2;
+        }
+
+        if let (Some(lt), Some(lrow)) = (&self.links_table, self.players[idx].link_row) {
+            if let Some(fm) = snap.form {
+                if lt.field("form").is_ok() {
+                    let v = lt.write_int_live(p, lrow, "form", fm.clamp(0, 5))?;
+                    self.players[idx].form = v;
+                }
+            }
+            if let Some(inj) = snap.injury {
+                if lt.field("injury").is_ok() {
+                    let v = lt.write_int_live(p, lrow, "injury", inj.max(0))?;
+                    self.players[idx].injury = v;
+                }
+            }
+            if let Some(r) = snap.reds {
+                if lt.field("reds").is_ok() {
+                    let _ = lt.write_int_live(p, lrow, "reds", r.max(0));
+                }
+            }
+            if let Some(y) = snap.yellows {
+                if lt.field("yellows").is_ok() {
+                    let _ = lt.write_int_live(p, lrow, "yellows", y.max(0));
+                }
+            }
+        }
+        Ok(idx)
+    }
+
+    pub fn forget_session_backup(&mut self, player_id: u32) {
+        self.player_backups.remove(&player_id);
     }
 
     /// 将单个球员的 TDB 内存行按字节恢复到首次修改前的原始状态（含比赛风格/位置/能力/状态）

@@ -12,7 +12,7 @@
 
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
-use crate::tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog};
+use crate::tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot};
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -1055,6 +1055,25 @@ impl Trainer {
     ) -> Result<(usize, String)> {
         let p = self.proc()?;
         catalog.restore_player(&p, player_id)
+    }
+
+    pub fn capture_tdb_snapshot(
+        &self,
+        catalog: &PlayerCatalog,
+        player_id: u32,
+    ) -> Result<(String, String, PlayerFieldSnapshot)> {
+        let p = self.proc()?;
+        catalog.capture_player_snapshot(&p, &self.cfg, player_id)
+    }
+
+    pub fn apply_tdb_snapshot(
+        &self,
+        catalog: &mut PlayerCatalog,
+        player_id: u32,
+        snap: &PlayerFieldSnapshot,
+    ) -> Result<usize> {
+        let p = self.proc()?;
+        catalog.apply_player_snapshot(&p, &self.cfg, player_id, snap)
     }
 
     pub fn write_career_batch(

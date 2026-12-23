@@ -14,7 +14,7 @@ use gpui::{
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
-use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog};
+use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile};
 use trainer::{beep, CameraStadiumInfo, HotkeyPoller, Trainer};
 
 // ---------------- 配色 ----------------
@@ -69,6 +69,9 @@ struct TrainerApp {
     only_career_team: bool,
     search_results: Vec<usize>,
     selected_player_label: SharedString,
+    // 持久修改与原厂快照 (fc27_player_edits.toml)
+    saved_edits: SavedEditsFile,
+    pending_auto_reapply: bool,
     // 球员编辑页状态 (纯内存直改)
     player_id_str: String,
     sel_styles: BTreeSet<u32>,
@@ -93,8 +96,23 @@ impl TrainerApp {
     fn new(cfg: Config, cx: &mut Context<Self>) -> Self {
         let styles = cfg.playstyle_list();
         let focus = cx.focus_handle();
+        let saved_edits = SavedEditsFile::load_from_disk();
+        let pending_auto_reapply = saved_edits.auto_reapply && !saved_edits.players.is_empty();
+        let mut init_log: Vec<SharedString> = vec![
+            "FC27 独立修改器 v0.3.9 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
+        ];
+        if !saved_edits.players.is_empty() {
+            init_log.push(
+                format!(
+                    "💾 已加载 {} 名球员的本地修改与原厂快照 (重启自动重应用：{})",
+                    saved_edits.players.len(),
+                    if saved_edits.auto_reapply { "开" } else { "关" }
+                )
+                .into(),
+            );
+        }
 
-        // 后台轮询：每 120ms 检测全局快捷键 F1..F6，每 ~1s 刷新比赛与镜头状态
+        // 后台轮询：每 120ms 检测全局快捷键 F1..F6，每 ~1s 刷新比赛与镜头状态，每 ~3s 尝试自动重应用持久修改
         cx.spawn(async move |this, cx| {
             let mut poller = HotkeyPoller::new();
             let mut tick = 0u32;
@@ -103,7 +121,8 @@ impl TrainerApp {
                 let keys = poller.poll();
                 tick = tick.wrapping_add(1);
                 let need_refresh = tick % 8 == 0;
-                if keys.is_empty() && !need_refresh {
+                let need_reapply_check = tick % 24 == 0;
+                if keys.is_empty() && !need_refresh && !need_reapply_check {
                     continue;
                 }
                 let ok = this.update(cx, |app, cx| {
@@ -116,6 +135,10 @@ impl TrainerApp {
                     }
                     if need_refresh && app.trainer.is_attached() {
                         app.refresh_match_status();
+                        changed = true;
+                    }
+                    if need_reapply_check && app.pending_auto_reapply && app.trainer.is_attached() {
+                        app.reapply_all_saved(true);
                         changed = true;
                     }
                     if changed {
@@ -135,7 +158,7 @@ impl TrainerApp {
             active_input: ActiveInput::None,
             trainer: Trainer::new(cfg),
             styles,
-            log: vec!["FC27 独立修改器 v0.3 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into()],
+            log: init_log,
             match_status: "未连接".into(),
             human_teams: Vec::new(),
             cam_info: None,
@@ -148,6 +171,8 @@ impl TrainerApp {
             only_career_team: false,
             search_results: Vec::new(),
             selected_player_label: "可在「内存球员库」中搜索并点选球员".into(),
+            saved_edits,
+            pending_auto_reapply,
             player_id_str: "0".into(),
             sel_styles: BTreeSet::new(),
             sel_styles_plus: BTreeSet::new(),
@@ -336,12 +361,244 @@ impl TrainerApp {
                 self.catalog = Some(cat);
                 self.run_catalog_search();
                 self.push_log(format!("已从游戏内存加载 {cnt} 名球员 (共 {tbls} 张 TDB 表)"));
+                if self.pending_auto_reapply && self.saved_edits.auto_reapply && !self.saved_edits.players.is_empty() {
+                    self.reapply_all_saved(false);
+                }
                 true
             }
             Err(e) => {
                 self.push_log(format!("❌ 加载内存数据库失败: {e}"));
                 false
             }
+        }
+    }
+
+    fn persist_saved_edits(&mut self) {
+        if let Err(e) = self.saved_edits.save_to_disk() {
+            self.push_log(format!("⚠️ 保存本地修改记录失败: {e}"));
+        }
+    }
+
+    fn refresh_editor_fields_from_idx(&mut self, cat_idx: usize) {
+        let Some(ref cat) = self.catalog else { return };
+        let Some(pl) = cat.players.get(cat_idx).cloned() else { return };
+        self.player_id_str = pl.player_id.to_string();
+        self.selected_player_label = format!(
+            "{} ({} | OVR {} / POT {} | {}★花式/{}★逆足 | Form {}/5)",
+            pl.name,
+            pl.team_name,
+            pl.overall,
+            pl.potential,
+            pl.skill_moves + 1,
+            pl.weak_foot,
+            pl.form
+        )
+        .into();
+        self.sel_styles = pl.playstyle_bits().into_iter().collect();
+        self.sel_styles_plus = pl.playstyle_plus_bits().into_iter().collect();
+        for &b in &self.sel_styles_plus {
+            self.sel_styles.remove(&b);
+        }
+        self.positions = pl.positions.clone();
+        self.form_val = pl.form.clamp(0, 5);
+        self.append_positions = false;
+    }
+
+    /// 写入单个球员到游戏内存 TDB，并自动在 fc27_player_edits.toml 留存原厂快照 + 最新修改
+    fn write_and_persist_player(&mut self, pid: u32, patch: &DirectPlayerWrite) {
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        let need_orig = !self.saved_edits.contains(pid);
+        let orig_snap = if need_orig {
+            self.catalog
+                .as_ref()
+                .and_then(|cat| self.trainer.capture_tdb_snapshot(cat, pid).ok())
+                .map(|(_, _, snap)| snap)
+        } else {
+            None
+        };
+
+        let write_res = match self.catalog.as_mut() {
+            Some(cat) => self.trainer.write_tdb_player(cat, pid, patch),
+            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+        };
+
+        match write_res {
+            Ok(msg) => {
+                let mut saved_note = "";
+                let captured = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|cat| self.trainer.capture_tdb_snapshot(cat, pid).ok());
+                let cur_idx = if pid == self.player_id() {
+                    self.catalog
+                        .as_ref()
+                        .and_then(|cat| cat.players.iter().position(|p| p.player_id == pid))
+                } else {
+                    None
+                };
+                if let Some((name, team, mod_snap)) = captured {
+                    self.saved_edits.upsert(pid, name, team, orig_snap, mod_snap);
+                    self.persist_saved_edits();
+                    saved_note = " [已存本地快照，重启可自动保留且随时可还原原厂]";
+                }
+                if let Some(idx) = cur_idx {
+                    self.refresh_editor_fields_from_idx(idx);
+                }
+                self.push_log(format!("{msg}{saved_note}"));
+            }
+            Err(e) => self.push_log(format!("❌ {e}")),
+        }
+    }
+
+    /// 将 fc27_player_edits.toml 中保存的修改重新应用到当前游戏内存 TDB
+    fn reapply_all_saved(&mut self, silent_if_not_ready: bool) {
+        if self.saved_edits.players.is_empty() {
+            if !silent_if_not_ready {
+                self.push_log("本地暂无已保存的球员修改记录");
+            }
+            self.pending_auto_reapply = false;
+            return;
+        }
+        if self.catalog.is_none() {
+            match self.trainer.load_player_catalog() {
+                Ok(cat) => {
+                    self.catalog = Some(cat);
+                }
+                Err(e) => {
+                    if !silent_if_not_ready {
+                        self.push_log(format!("❌ 无法加载内存数据库以重应用修改: {e}"));
+                    }
+                    return;
+                }
+            }
+        }
+        let entries = self.saved_edits.players.clone();
+        let total = entries.len();
+        let mut applied = 0usize;
+        let mut cur_idx_to_refresh = None;
+        let cur_pid = self.player_id();
+        if let Some(cat) = self.catalog.as_mut() {
+            for entry in &entries {
+                if let Ok(idx) = self.trainer.apply_tdb_snapshot(cat, entry.player_id, &entry.modified) {
+                    applied += 1;
+                    if entry.player_id == cur_pid {
+                        cur_idx_to_refresh = Some(idx);
+                    }
+                }
+            }
+        }
+        self.pending_auto_reapply = false;
+        self.run_catalog_search();
+        if let Some(idx) = cur_idx_to_refresh {
+            self.refresh_editor_fields_from_idx(idx);
+        }
+        self.push_log(format!(
+            "🔄 已重应用 {applied}/{total} 名已保存球员的修改 (随时可一键还原原厂数据)"
+        ));
+    }
+
+    /// 恢复单个球员为首次修改前的原厂数据 (跨重启有效)
+    fn restore_single_player(&mut self, pid: u32) {
+        if pid == 0 {
+            self.push_log("❌ 请先选择球员");
+            return;
+        }
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        if let Some(entry) = self.saved_edits.find(pid).cloned() {
+            let res = match self.catalog.as_mut() {
+                Some(cat) => {
+                    let r = self.trainer.apply_tdb_snapshot(cat, pid, &entry.original);
+                    if r.is_ok() {
+                        cat.forget_session_backup(pid);
+                    }
+                    r
+                }
+                None => Err(anyhow::anyhow!("内存数据库未就绪")),
+            };
+            match res {
+                Ok(idx) => {
+                    self.saved_edits.remove(pid);
+                    self.persist_saved_edits();
+                    self.run_catalog_search();
+                    self.refresh_editor_fields_from_idx(idx);
+                    self.push_log(format!(
+                        "↩ 已将 {} (ID {pid}) 恢复为首次修改前的原厂数据(含34项能力/风格/位置)，并已清除本地持久记录",
+                        entry.name
+                    ));
+                }
+                Err(e) => self.push_log(format!("❌ 恢复失败: {e}")),
+            }
+            return;
+        }
+        let res = match self.catalog.as_mut() {
+            Some(cat) => self.trainer.restore_tdb_player(cat, pid),
+            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+        };
+        match res {
+            Ok((idx, msg)) => {
+                self.run_catalog_search();
+                self.refresh_editor_fields_from_idx(idx);
+                self.push_log(msg);
+            }
+            Err(e) => self.push_log(format!("❌ {e}")),
+        }
+    }
+
+    /// 一键将全部已保存修改的球员恢复为原厂默认数据
+    fn restore_all_saved_players(&mut self) {
+        if self.saved_edits.players.is_empty() {
+            self.push_log("当前没有已保存的球员修改记录");
+            return;
+        }
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        let entries = self.saved_edits.players.clone();
+        let cur_pid = self.player_id();
+        let mut restored = 0usize;
+        let mut remaining = Vec::new();
+        let mut cur_idx_to_refresh = None;
+        if let Some(cat) = self.catalog.as_mut() {
+            for entry in entries {
+                match self.trainer.apply_tdb_snapshot(cat, entry.player_id, &entry.original) {
+                    Ok(idx) => {
+                        cat.forget_session_backup(entry.player_id);
+                        restored += 1;
+                        if entry.player_id == cur_pid {
+                            cur_idx_to_refresh = Some(idx);
+                        }
+                    }
+                    Err(_) => remaining.push(entry),
+                }
+            }
+        }
+        self.saved_edits.players = remaining;
+        self.pending_auto_reapply = false;
+        self.persist_saved_edits();
+        self.run_catalog_search();
+        if let Some(idx) = cur_idx_to_refresh {
+            self.refresh_editor_fields_from_idx(idx);
+        }
+        self.push_log(format!("↩ 已将 {restored} 名球员全部恢复为原厂默认数据"));
+    }
+
+    fn select_saved_player(&mut self, pid: u32) {
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        if let Some(idx) = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.players.iter().position(|p| p.player_id == pid))
+        {
+            self.load_player_into_editor(idx);
+        } else {
+            self.player_id_str = pid.to_string();
+            self.push_log(format!("⚠️ 当前内存球员库中未找到 ID={pid}"));
         }
     }
 
@@ -379,30 +636,17 @@ impl TrainerApp {
     }
 
     fn load_player_into_editor(&mut self, cat_idx: usize) {
-        let Some(ref cat) = self.catalog else { return };
-        let Some(pl) = cat.players.get(cat_idx).cloned() else { return };
-        self.player_id_str = pl.player_id.to_string();
-        self.selected_player_label = format!(
-            "{} ({} | OVR {} / POT {} | {}★花式/{}★逆足 | Form {}/5)",
-            pl.name,
-            pl.team_name,
-            pl.overall,
-            pl.potential,
-            pl.skill_moves + 1,
-            pl.weak_foot,
-            pl.form
-        )
-        .into();
-        self.sel_styles = pl.playstyle_bits().into_iter().collect();
-        self.sel_styles_plus = pl.playstyle_plus_bits().into_iter().collect();
-        for &b in &self.sel_styles_plus {
-            self.sel_styles.remove(&b);
-        }
-        self.positions = pl.positions.clone();
-        self.form_val = pl.form.clamp(0, 5);
-        self.append_positions = false;
+        let Some((name, pid)) = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.players.get(cat_idx))
+            .map(|pl| (pl.name.clone(), pl.player_id))
+        else {
+            return;
+        };
+        self.refresh_editor_fields_from_idx(cat_idx);
         self.tab = Tab::Player;
-        self.push_log(format!("已载入内存球员 {} (ID {}) 到编辑器", pl.name, pl.player_id));
+        self.push_log(format!("已载入内存球员 {name} (ID {pid}) 到编辑器"));
     }
 
     fn build_direct_write(&self) -> DirectPlayerWrite {
@@ -1168,12 +1412,14 @@ impl TrainerApp {
                 let ps_cnt = pl.playstyle_bits().len();
                 let psp_cnt = pl.playstyle_plus_bits().len();
                 let inj_tag = if pl.injury > 0 { " [伤]" } else { "" };
+                let saved_tag = if self.saved_edits.contains(pid) { " [已保存]" } else { "" };
                 let summary = format!(
-                    "[{:02}/{:02}] {}{}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  ID:{}",
+                    "[{:02}/{:02}] {}{}{}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  ID:{}",
                     pl.overall,
                     pl.potential,
                     pl.name,
                     inj_tag,
+                    saved_tag,
                     pl.team_name,
                     if pos_str.is_empty() { "-" } else { &pos_str },
                     pl.skill_moves + 1,
@@ -1217,11 +1463,7 @@ impl TrainerApp {
                                             heal_and_clear_cards: true,
                                             ..Default::default()
                                         };
-                                        let res = match this.catalog.as_mut() {
-                                            Some(c) => this.trainer.write_tdb_player(c, pid, &patch),
-                                            None => Err(anyhow::anyhow!("请先加载内存球员库")),
-                                        };
-                                        this.report(res);
+                                        this.write_and_persist_player(pid, &patch);
                                         cx.notify();
                                     })),
                             ),
@@ -1394,46 +1636,30 @@ impl TrainerApp {
                 })),
             );
 
-        let has_tdb_bk = self
-            .catalog
-            .as_ref()
-            .is_some_and(|c| c.has_player_backup(self.player_id()));
+        let cur_pid = self.player_id();
+        let has_tdb_bk = self.saved_edits.contains(cur_pid)
+            || self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.has_player_backup(cur_pid));
         let actions = row()
-            .child(button("write_tdb_mem", "🔥 直接写入游戏内存 TDB (立即生效)", true).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
+            .child(button("write_tdb_mem", "🔥 直接写入游戏内存 TDB (立即生效+自动存档)", true).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
                     let pid = this.player_id();
                     if pid == 0 {
                         this.push_log("❌ 请先输入或在「内存球员库」中选择球员");
-                    } else if this.ensure_catalog_loaded() {
+                    } else {
                         let patch = this.build_direct_write();
-                        let res = match this.catalog.as_mut() {
-                            Some(cat) => this.trainer.write_tdb_player(cat, pid, &patch),
-                            None => Err(anyhow::anyhow!("内存数据库未就绪")),
-                        };
-                        this.report(res);
+                        this.write_and_persist_player(pid, &patch);
                     }
                     cx.notify();
-                },
-            )))
+                }),
+            ))
             .child(
-                danger_button("restore_tdb_pl", "↩ 恢复该球员默认数据(含风格)", has_tdb_bk).on_click(cx.listener(
+                danger_button("restore_tdb_pl", "↩ 恢复该球员原厂数据(含风格)", has_tdb_bk).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         let pid = this.player_id();
-                        if pid == 0 {
-                            this.push_log("❌ 请先选择球员");
-                        } else {
-                            let res = match this.catalog.as_mut() {
-                                Some(cat) => this.trainer.restore_tdb_player(cat, pid),
-                                None => Err(anyhow::anyhow!("内存数据库未就绪")),
-                            };
-                            match res {
-                                Ok((idx, msg)) => {
-                                    this.load_player_into_editor(idx);
-                                    this.push_log(msg);
-                                }
-                                Err(e) => this.push_log(format!("❌ {e}")),
-                            }
-                        }
+                        this.restore_single_player(pid);
                         cx.notify();
                     },
                 )),
@@ -1470,6 +1696,61 @@ impl TrainerApp {
                 cx.notify();
             })));
 
+        let saved_cnt = self.saved_edits.players.len();
+        let auto_on = self.saved_edits.auto_reapply;
+        let persist_row = row()
+            .child(
+                button(
+                    "toggle_auto_reapply",
+                    if auto_on { "🔄 重启自动重应用：开启" } else { "🔄 重启自动重应用：关闭" },
+                    auto_on,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.saved_edits.auto_reapply = !this.saved_edits.auto_reapply;
+                    this.persist_saved_edits();
+                    this.push_log(if this.saved_edits.auto_reapply {
+                        "已开启：下次重启游戏连接修改器时自动重应用已保存的球员修改"
+                    } else {
+                        "已关闭重启自动重应用 (仍可随时手动重应用或恢复原厂)"
+                    });
+                    cx.notify();
+                })),
+            )
+            .child(
+                button("reapply_saved", format!("🔁 立即重应用已保存修改 ({saved_cnt}人)"), false).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.reapply_all_saved(false);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                danger_button("restore_all_saved", format!("↩ 恢复全部为原厂 ({saved_cnt}人)"), saved_cnt > 0)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restore_all_saved_players();
+                        cx.notify();
+                    })),
+            );
+
+        let mut saved_chips = row().child(div().text_xs().text_color(rgb(DIM)).child(if saved_cnt > 0 {
+            "已保存修改与原厂快照的球员 (点击载入/恢复)："
+        } else {
+            "修改球员后将自动保存原厂快照到 fc27_player_edits.toml — 重启游戏不丢失且随时可100%还原原厂"
+        }));
+        for entry in self.saved_edits.players.iter() {
+            let pid = entry.player_id;
+            let active = cur_pid == pid;
+            let lbl = format!("{} [{}]", entry.name, pid);
+            saved_chips = saved_chips.child(
+                button(ElementId::NamedInteger("svpl".into(), pid as u64), lbl, active).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.select_saved_player(pid);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
         let selected_count = self.sel_styles.len() + self.sel_styles_plus.len();
         panel("👤 球员纯内存直改 (41项 PlayStyles+ / 位置1~7 / 状态Form / 34项能力 / 伤病)")
             .child(id_row)
@@ -1484,6 +1765,20 @@ impl TrainerApp {
             .child(div().text_sm().text_color(rgb(DIM)).child("永久能力与特性选项："))
             .child(extra_row)
             .child(actions)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(CARD))
+                    .child(div().text_xs().text_color(rgb(GOLD)).child(
+                        "💾 跨重启持久修改 & 原厂备份 (自动保存在同目录 fc27_player_edits.toml)",
+                    ))
+                    .child(persist_row)
+                    .child(saved_chips),
+            )
     }
 
     fn render_career_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -1638,9 +1933,15 @@ impl Render for TrainerApp {
                     .child(
                         button("attach", if attached { "重新连接" } else { "连接 FC27.exe" }, !attached).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.catalog = None;
                                 let r = this.trainer.attach();
+                                let ok = r.is_ok();
                                 this.report(r);
                                 this.refresh_match_status();
+                                if ok && this.saved_edits.auto_reapply && !this.saved_edits.players.is_empty() {
+                                    this.pending_auto_reapply = true;
+                                    this.reapply_all_saved(true);
+                                }
                                 cx.notify();
                             }),
                         ),
