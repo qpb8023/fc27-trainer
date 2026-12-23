@@ -55,6 +55,7 @@ struct TrainerApp {
     styles: Vec<PlaystyleDef>,
     log: Vec<SharedString>,
     match_status: SharedString,
+    human_teams: Vec<u32>,
     cam_info: Option<CameraStadiumInfo>,
     hotkeys_enabled: bool,
     // 比赛页输入
@@ -136,6 +137,7 @@ impl TrainerApp {
             styles,
             log: vec!["FC27 独立修改器 v0.3 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into()],
             match_status: "未连接".into(),
+            human_teams: Vec::new(),
             cam_info: None,
             hotkeys_enabled: true,
             jump_min_str: "89".into(),
@@ -439,12 +441,16 @@ impl TrainerApp {
     fn refresh_match_status(&mut self) {
         if !self.trainer.is_attached() {
             self.match_status = "未连接".into();
+            self.human_teams.clear();
             self.cam_info = None;
         } else {
+            self.trainer.sync_match_rules();
             self.cam_info = self.trainer.read_camera_stadium_info();
             if let Some(info) = self.trainer.read_match_info() {
+                self.human_teams = info.human_teams.clone();
                 self.match_status = info.format_summary().into();
             } else {
+                self.human_teams.clear();
                 self.match_status = "已连接 (等待进入比赛)".into();
             }
         }
@@ -826,22 +832,49 @@ impl TrainerApp {
                 cx.notify();
             })));
 
+        let opp_banned = match self.human_teams.as_slice() {
+            [0] => dis_a,
+            [1] => dis_h,
+            _ => false,
+        };
         let goal_rules_row = row()
-            .child(div().text_sm().text_color(rgb(DIM)).child("球门封锁 & 金球制胜："))
-            .child(danger_button("dg_h", if dis_h { "🧱 封死主队进球：开" } else { "🧱 封死主队进球" }, dis_h).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(div().text_sm().text_color(rgb(DIM)).child("禁止进球(判无效/门球)："))
+            .child(
+                button(
+                    "dg_opp",
+                    if opp_banned { "🛡️ 禁对手进球(封我门)：开" } else { "🛡️ 禁对手进球(封我门)" },
+                    opp_banned,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_ban_opp_goals(!opp_banned);
+                    this.report(r);
+                    cx.notify();
+                })),
+            )
+            .child(
+                danger_button(
+                    "dg_h",
+                    if dis_h { "🧱 禁主队进球(封客门)：开" } else { "🧱 禁主队进球(封客门)" },
+                    dis_h,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_disabled_goals(!dis_h, dis_a);
                     this.report(r);
                     cx.notify();
-                }),
-            ))
-            .child(danger_button("dg_a", if dis_a { "🧱 封死客队进球：开" } else { "🧱 封死客队进球" }, dis_a).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                })),
+            )
+            .child(
+                danger_button(
+                    "dg_a",
+                    if dis_a { "🧱 禁客队进球(封主门)：开" } else { "🧱 禁客队进球(封主门)" },
+                    dis_a,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_disabled_goals(dis_h, !dis_a);
                     this.report(r);
                     cx.notify();
-                }),
-            ))
+                })),
+            )
             .child(button("gg_h", if gg_h { "🥇 主队金球制胜：开" } else { "🥇 主队金球制胜" }, gg_h).on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_golden_goal(!gg_h, gg_a);

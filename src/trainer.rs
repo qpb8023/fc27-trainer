@@ -744,21 +744,71 @@ impl Trainer {
     }
 
     // ============================================================
-    // 16. Cat 1: 封死球门 / 禁止进球 (lxSetDisabledGoals @ 0x6DB0808)
-    //     MatchRules + 0x17E0 + team*8 (u64 bitset): 0=允许, u64::MAX=封死
+    // 16. Cat 1: 球门封锁 / 禁止进球 (lxSetDisabledGoals @ 0x6DB0808)
+    //     IsGoalDisabled (0x6C15EC8):
+    //       - 读 MatchRules + 0x17E0 + scoring_team * 8 (eastl::bitset<4>)
+    //       - 0x6C15EF2: popcnt(mask) == 4 (即 0x0F: OwnGoal|HeaderVolley|Normal|Setplay)
+    //         直接命中引擎快速通道返回 true；u64::MAX 的 popcnt=64 会跳过快速通道！
+    //     语义 (0x2295790 CheckerInvalidGoalScored):
+    //       - team=0 (+0x17E0): 禁止主队进球 (封客队球门，主队射进判无效/门球或角球)
+    //       - team=1 (+0x17E8): 禁止客队进球 (封主队球门，客队射进判无效/门球或角球)
     // ============================================================
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
+        const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
         let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
-        p.write::<u64>(rules + 0x17E0, if home { u64::MAX } else { 0 })?;
-        p.write::<u64>(rules + 0x17E8, if away { u64::MAX } else { 0 })?;
+        p.write::<u64>(rules + 0x17E0, if home { DISABLE_ALL_GOALS_MASK } else { 0 })?;
+        p.write::<u64>(rules + 0x17E8, if away { DISABLE_ALL_GOALS_MASK } else { 0 })?;
         self.disable_home_goal = home;
         self.disable_away_goal = away;
         Ok(format!(
-            "球门封锁更新: 主队进球={} / 客队进球={}",
-            if home { "已封死" } else { "正常" },
-            if away { "已封死" } else { "正常" }
+            "禁止进球已更新: 禁主队进球(封客门)={} / 禁客队进球(封主门)={}（球进网后裁判判无效并改判门球/角球，不计分）",
+            if home { "开" } else { "关" },
+            if away { "开" } else { "关" }
         ))
+    }
+
+    /// 一键封锁我方球门（自动识别我方主/客队，禁止对手进球）
+    pub fn set_ban_opp_goals(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        let mg = get_match_gameplay(&p, self.gameplay_ptr_addr)?;
+        let player_mgr = get_player_manager(&p, mg)?;
+        let mode = self.team_mode.lock().clone();
+        let our_teams = detect_target_teams(&p, mg, player_mgr, &self.cfg.stamina, &mode);
+        match our_teams.as_slice() {
+            [0] => self.set_disabled_goals(self.disable_home_goal, on),
+            [1] => self.set_disabled_goals(on, self.disable_away_goal),
+            [0, 1] => bail!("当前为双方人类对战，请手动点击「禁主队进球」或「禁客队进球」"),
+            _ => bail!("未能识别我方队伍（请先开球或手动切换主/客队按钮）"),
+        }
+    }
+
+    /// 同步 MatchRules 中的进球封锁 / 金球 / 进球倍数状态到 UI
+    pub fn sync_match_rules(&mut self) {
+        let Some(p) = self.proc.as_ref() else { return };
+        let Ok(rules) = get_match_rules(p, self.gameplay_ptr_addr) else { return };
+        if let Ok(m0) = p.read::<u64>(rules + 0x17E0) {
+            self.disable_home_goal = m0 != 0;
+        }
+        if let Ok(m1) = p.read::<u64>(rules + 0x17E8) {
+            self.disable_away_goal = m1 != 0;
+        }
+        if let Ok(g0) = p.read::<u8>(rules + 0x16C8) {
+            self.golden_home = g0 != 0;
+        }
+        if let Ok(g1) = p.read::<u8>(rules + 0x16C9) {
+            self.golden_away = g1 != 0;
+        }
+        if let Ok(v0) = p.read::<i32>(rules + 0x16DC) {
+            if (1..=99).contains(&v0) {
+                self.home_goal_val = v0;
+            }
+        }
+        if let Ok(v1) = p.read::<i32>(rules + 0x16E0) {
+            if (1..=99).contains(&v1) {
+                self.away_goal_val = v1;
+            }
+        }
     }
 
     // ============================================================
