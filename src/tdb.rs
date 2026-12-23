@@ -445,12 +445,12 @@ impl CareerLiveManagers {
         let dom_get_ovr = p
             .aob_scan_all("48 89 5C 24 08 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E9 48 81 EC D0 00 00 00")
             .ok()
-            .and_then(|v| (v.len() == 1).then_some(v[0]))
+            .and_then(|v| (v.len() == 1).then(|| v[0]))
             .unwrap_or(p.module_base + DOM_GET_OVR_RVA);
         let dom_get_attr = p
             .aob_scan_all("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 EC 50 49 63 F0 41 8A")
             .ok()
-            .and_then(|v| (v.len() == 1).then_some(v[0]))
+            .and_then(|v| (v.len() == 1).then(|| v[0]))
             .unwrap_or(p.module_base + DOM_GET_ATTR_RVA);
         let dom_update = p
             .aob_scan_all("4C 8B F9 44 8A DA 48 8B 49 08 48 8B 81 38 10 00 00 4C 8B 00 41 80 78 2C")
