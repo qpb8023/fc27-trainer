@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod config;
 mod debugwatch;
 mod process;
@@ -1614,6 +1616,8 @@ impl Render for TrainerApp {
     }
 }
 
+const EMBEDDED_CONFIG: &str = include_str!("../trainer.toml");
+
 fn load_config() -> Config {
     let mut candidates = vec![std::path::PathBuf::from("trainer.toml")];
     if let Ok(exe) = std::env::current_exe() {
@@ -1622,13 +1626,34 @@ fn load_config() -> Config {
         }
     }
     for p in &candidates {
-        match Config::load(p) {
-            Ok(c) => return c,
-            Err(e) if p.exists() => panic!("配置文件 {} 解析失败: {e}", p.display()),
-            Err(_) => {}
+        if p.exists() {
+            if let Ok(c) = Config::load(p) {
+                return c;
+            }
         }
     }
-    panic!("找不到 trainer.toml，请放在程序同目录下");
+    // 找不到外部 trainer.toml 时自动回退到内置默认配置，实现单文件 exe 直接双击运行
+    toml::from_str(EMBEDDED_CONFIG).expect("内置默认配置解析失败")
+}
+
+fn show_error_dialog(title: &str, body: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let to_wide = |s: &str| -> Vec<u16> { OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+    let t = to_wide(title);
+    let b = to_wide(body);
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), b.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!("FC27 修改器发生异常:\n{info}");
+        let _ = std::fs::write("fc27_trainer_crash.log", &msg);
+        show_error_dialog("FC27 修改器启动/运行错误", &msg);
+    }));
 }
 
 fn run_scan(cfg: &Config, a: &[String]) -> anyhow::Result<()> {
@@ -1772,12 +1797,22 @@ fn run_diag(cfg: Config) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_cli = args.iter().any(|a| a == "--diag") || args.first().map(|s| s.as_str()) == Some("scan");
+    if is_cli {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    } else {
+        install_panic_hook();
+    }
     let cfg = load_config();
-    if std::env::args().any(|a| a == "--diag") {
+    if args.iter().any(|a| a == "--diag") {
         run_diag(cfg);
         return;
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("scan") {
         if let Err(e) = run_scan(&cfg, &args[1..]) {
             println!("错误: {e}");

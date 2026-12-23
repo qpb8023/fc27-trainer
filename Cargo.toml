@@ -1,6 +1,6 @@
 [package]
 name = "fc27_trainer"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "EA SPORTS FC 27 独立离线单机修改器 (Rust + GPUI + 全内存 TDB 直改)"
 
@@ -17,6 +17,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_System_Memory",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Kernel",
