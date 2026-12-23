@@ -848,6 +848,7 @@ impl TrainerApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_ban_opp_goals(!opp_banned);
                     this.report(r);
+                    this.refresh_match_status();
                     cx.notify();
                 })),
             )
@@ -860,6 +861,7 @@ impl TrainerApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_disabled_goals(!dis_h, dis_a);
                     this.report(r);
+                    this.refresh_match_status();
                     cx.notify();
                 })),
             )
@@ -872,6 +874,7 @@ impl TrainerApp {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let r = this.trainer.set_disabled_goals(dis_h, !dis_a);
                     this.report(r);
+                    this.refresh_match_status();
                     cx.notify();
                 })),
             )

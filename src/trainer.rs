@@ -784,8 +784,14 @@ impl Trainer {
         let mode = self.team_mode.lock().clone();
         let our_teams = detect_target_teams(&p, mg, player_mgr, &self.cfg.stamina, &mode);
         match our_teams.as_slice() {
-            [0] => self.set_disabled_goals(self.disable_home_goal, on),
-            [1] => self.set_disabled_goals(on, self.disable_away_goal),
+            [0] => {
+                let msg = self.set_disabled_goals(self.disable_home_goal, on)?;
+                Ok(format!("我方=主队 → {msg}"))
+            }
+            [1] => {
+                let msg = self.set_disabled_goals(on, self.disable_away_goal)?;
+                Ok(format!("我方=客队 → {msg}"))
+            }
             [0, 1] => bail!("当前为双方人类对战，请手动点击「禁主队进球」或「禁客队进球」"),
             _ => bail!("未能识别我方队伍（请先开球或手动切换主/客队按钮）"),
         }
@@ -1178,6 +1184,7 @@ fn restore_opp_athletic_backup(p: &GameProcess, bk_arc: &Arc<Mutex<HashMap<usize
             let _ = p.write::<f32>(fatigue + 0x678 + idx * 4, orig[k]);
             let _ = p.write::<f32>(fatigue + 0x120 + idx * 4, orig[k]);
         }
+        let _ = p.write::<u8>(fatigue + 0xB4, 0);
         let _ = p.write::<f32>(fatigue + 0x230, 0.0);
         let _ = p.write::<u8>(fatigue + 0x249, 0);
     }
@@ -1193,7 +1200,11 @@ fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
     Some(e as usize)
 }
 
-/// 自动识别人类操控球队：优先通过 UserManager (mg+0xFE8 -> active_users +0xA50..+0xA58, local_human=+0x864==1, side=+0x83C)
+/// 自动识别人类操控球队：通过 UserManager (mg+0xFE8 -> active_users +0xA50..+0xA58)
+/// 实机遍历全部 24 个 User 槽位验证：
+///   - 槽位 0..21 (人类)：+0x864 (is_ai) == 0 且 +0x86C (controller_idx) >= 0
+///   - 槽位 22..23 (CPU)：+0x864 (is_ai) == 1 且 +0x86C == -2
+///   - +0x83C 为球队阵营 (0=主队, 1=客队)；注意 +0x840 会随控球状态在 0/2 间跳变，不可用于区分人机
 fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
     match mode {
         "home" => return vec![0],
@@ -1215,11 +1226,10 @@ fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &St
                         if !is_valid_ptr(u) {
                             continue;
                         }
-                        // 实机验证：local_human (+0x864) == 1 且 type (+0x840) == 0 为人类玩家；side (+0x83C) 为 0(主) / 1(客)
-                        let is_local: i32 = p.read(u as usize + 0x864).unwrap_or(0);
-                        let utype: i32 = p.read(u as usize + 0x840).unwrap_or(-1);
+                        let is_ai: i32 = p.read(u as usize + 0x864).unwrap_or(1);
+                        let ctrl_idx: i32 = p.read(u as usize + 0x86C).unwrap_or(-2);
                         let side: i32 = p.read(u as usize + 0x83C).unwrap_or(-1);
-                        if (is_local == 1 || utype == 0) && (side == 0 || side == 1) {
+                        if is_ai == 0 && ctrl_idx >= 0 && (side == 0 || side == 1) {
                             let s = side as u32;
                             if !human.contains(&s) {
                                 human.push(s);
@@ -1230,6 +1240,7 @@ fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &St
             }
         }
     }
+    human.sort_unstable();
     human
 }
 
@@ -1326,10 +1337,11 @@ fn apply_stamina_tick(
         for t in 0..2u32 {
             if !our_teams.contains(&t) {
                 for pl in collect_team_players(p, player_mgr, clock, t, cfg) {
-                    let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
-                    // lt=0.99, st=1.00 让 HUD 体力条归零且满足 0x14490CC (st > lt+(1-lt)*c) 触发极度疲劳 IsVeryTired=1
-                    let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 0.99);
-                    let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.00);
+                    // 0x1163564: 开启 +0xB4=1 冻结引擎自动回体，避免 50ms 轮询间 st 回弹造成额外交替闪烁；
+                    // 0x116359B (0x19C8C18) 仍每帧正常执行疲劳惩罚
+                    let _ = p.write::<u8>(pl.fatigue + 0xB4, 1);
+                    let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 1.0);
+                    let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.0);
                     let _ = p.write::<u8>(pl.fatigue + 0x249, 1);
                     // 0x1163973: 冲刺速度疲劳惩罚 (+0x230 = 1.0 压到引擎最低冲刺速度)
                     let _ = p.write::<f32>(pl.fatigue + 0x230, 1.0);
