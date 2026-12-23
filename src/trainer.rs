@@ -104,6 +104,8 @@ pub struct Trainer {
     ctrl_fatigue_flag_backup: Option<(usize, u8)>,
     // 我方全员 5★ 花式备份: (pdata_addr, orig_pdata, Option<(sync_addr, orig_sync)>)
     skill_backup: Vec<(usize, i32, Option<(usize, i32)>)>,
+    // 局内 PlayStyles / PlayStyle+ 备份: pdata_addr -> 原始 47 字节 (pdata+0x1C4..+0x1F2)
+    playstyle_backup: HashMap<usize, [u8; 47]>,
     // Cat 1 进阶玩法状态追踪
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
@@ -135,6 +137,7 @@ impl Trainer {
             opp_athletic_backup: Arc::new(Mutex::new(HashMap::new())),
             ctrl_fatigue_flag_backup: None,
             skill_backup: Vec::new(),
+            playstyle_backup: HashMap::new(),
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -153,12 +156,25 @@ impl Trainer {
         let p = GameProcess::attach(&self.cfg.process_name, &self.cfg.module_name)?;
         let gp_addr = resolve_gameplay_ptr(&p, &self.cfg);
         self.gameplay_ptr_addr = gp_addr;
+        // 自动检测 FC27.exe 是否残留上次未解冻的 0xEB 补丁，确保连接后可直接一键解冻
+        let mut pre_frozen = false;
+        if let Ok(patch) = parse_hex_bytes(&self.cfg.freeze_timer.patch_bytes) {
+            if let Ok(hit) = p.aob_scan(&self.cfg.freeze_timer.signature) {
+                let addr = (hit as i64 + self.cfg.freeze_timer.offset) as usize;
+                let mut cur = vec![0u8; patch.len()];
+                if p.read_bytes(addr, &mut cur).is_ok() && cur == patch && patch == [0xEB] {
+                    self.timer_patch = Some(TimerPatch { addr, original: vec![0x74] });
+                    pre_frozen = true;
+                }
+            }
+        }
         let msg = format!(
-            "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}",
+            "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
             p.pid,
             p.module_base,
-            gp_addr.saturating_sub(p.module_base)
+            gp_addr.saturating_sub(p.module_base),
+            if pre_frozen { " [检测到比赛时间已冻结，可随时解除]" } else { "" }
         );
         self.proc = Some(Arc::new(p));
         Ok(msg)
@@ -169,6 +185,7 @@ impl Trainer {
         let _ = self.set_no_rules(false);
         let _ = self.set_our_team_99(false);
         let _ = self.set_our_team_5star_skills(false);
+        let _ = self.restore_playstyles_in_match();
         let _ = self.set_disable_kick_error(false);
         let _ = self.set_force_shot_side(-2);
         let _ = self.set_disable_cpu_gk_rush(false);
@@ -184,6 +201,29 @@ impl Trainer {
         self.stop_worker();
         self.proc = None;
         self.gameplay_ptr_addr = 0;
+    }
+
+    /// 一键恢复本场比赛的全部局内修改（时间/体力/规则/99属性/5★花式/比赛风格/进阶玩法）
+    pub fn reset_all_match_mods(&mut self) -> Result<String> {
+        let _ = self.proc()?;
+        let _ = self.set_timer_frozen(false);
+        let _ = self.set_clock_speed(1.0);
+        let _ = self.set_infinite_stamina(false);
+        let _ = self.set_opp_zero_stamina(false);
+        let _ = self.set_fatigue_multiplier(1.0);
+        let _ = self.set_no_rules(false);
+        let _ = self.set_our_team_99(false);
+        let _ = self.set_our_team_5star_skills(false);
+        let _ = self.restore_playstyles_in_match();
+        let _ = self.set_house_rules_attr_delta(0.0);
+        let _ = self.set_disable_kick_error(false);
+        let _ = self.set_force_shot_side(-2);
+        let _ = self.set_disable_cpu_gk_rush(false);
+        let _ = self.set_penalty_overlay(false);
+        let _ = self.set_disabled_goals(false, false);
+        let _ = self.set_golden_goal(false, false);
+        let _ = self.set_goal_value(1, 1);
+        Ok("已恢复本场比赛全部局内修改为默认状态（时间已解冻、体力/属性/花式/风格/规则已还原）".into())
     }
 
     pub fn is_attached(&self) -> bool {
@@ -255,17 +295,16 @@ impl Trainer {
     }
 
     pub fn set_timer_frozen(&mut self, freeze: bool) -> Result<()> {
-        if freeze == self.timer_frozen() {
-            return Ok(());
-        }
         if freeze {
+            if self.timer_frozen() {
+                return Ok(());
+            }
             let p = self.proc()?;
             let c = &self.cfg.freeze_timer;
             let patch = parse_hex_bytes(&c.patch_bytes)?;
             let addr = (p.aob_scan(&c.signature)? as i64 + c.offset) as usize;
             let mut original = vec![0u8; patch.len()];
             p.read_bytes(addr, &mut original)?;
-            // 若上次残留已打补丁的 0xEB，解冻时应恢复原始 je (0x74)
             if original == patch && patch == [0xEB] {
                 original = vec![0x74];
             }
@@ -274,6 +313,16 @@ impl Trainer {
         } else if let Some(tp) = self.timer_patch.take() {
             if let Some(p) = &self.proc {
                 p.patch_code(tp.addr, &tp.original)?;
+            }
+        } else if let Some(p) = &self.proc {
+            // 即使本地未记录 timer_patch，也主动扫描并还原残留的 0xEB 补丁
+            let c = &self.cfg.freeze_timer;
+            if let (Ok(patch), Ok(hit)) = (parse_hex_bytes(&c.patch_bytes), p.aob_scan(&c.signature)) {
+                let addr = (hit as i64 + c.offset) as usize;
+                let mut cur = vec![0u8; patch.len()];
+                if p.read_bytes(addr, &mut cur).is_ok() && cur == patch && patch == [0xEB] {
+                    p.patch_code(addr, &[0x74])?;
+                }
             }
         }
         Ok(())
@@ -655,9 +704,13 @@ impl Trainer {
 
     // ============================================================
     // 10. 比赛内实时给当前我方全员赋予所选 PlayStyles / PlayStyle+
-    //     (0x6d9cce1: pdata + 0x1C4 + bit = 1 或 2)
+    //     (0x6d9cce1: pdata + 0x1C4 + bit = 1 或 2)，支持备份与恢复默认
     // ============================================================
-    pub fn apply_playstyles_in_match(&self, normal: &[u32], plus: &[u32]) -> Result<String> {
+    pub fn playstyles_modified(&self) -> bool {
+        !self.playstyle_backup.is_empty()
+    }
+
+    pub fn apply_playstyles_in_match(&mut self, normal: &[u32], plus: &[u32]) -> Result<String> {
         if normal.is_empty() && plus.is_empty() {
             bail!("请先在「球员编辑」页勾选至少一个比赛风格");
         }
@@ -667,6 +720,12 @@ impl Trainer {
             bail!("未在比赛中找到我方球员");
         }
         for pl in &players {
+            if !self.playstyle_backup.contains_key(&pl.pdata) {
+                let mut orig = [0u8; 47];
+                if p.read_bytes(pl.pdata + 0x1C4, &mut orig).is_ok() {
+                    self.playstyle_backup.insert(pl.pdata, orig);
+                }
+            }
             for &b in normal {
                 if b <= 46 {
                     let _ = p.write::<u8>(pl.pdata + 0x1C4 + b as usize, 1);
@@ -679,11 +738,25 @@ impl Trainer {
             }
         }
         Ok(format!(
-            "已实时为我方 {} 名场上球员注入 {} 个普通风格 + {} 个金标 PlayStyle+",
+            "已实时为我方 {} 名场上球员注入 {} 个普通风格 + {} 个金标 PlayStyle+（已备份原风格，可随时恢复）",
             players.len(),
             normal.len(),
             plus.len()
         ))
+    }
+
+    pub fn restore_playstyles_in_match(&mut self) -> Result<String> {
+        if self.playstyle_backup.is_empty() {
+            return Ok("当前没有需要恢复的局内比赛风格修改".into());
+        }
+        let p = self.proc()?;
+        let mut restored = 0usize;
+        for (pdata, orig) in self.playstyle_backup.drain() {
+            if p.write_bytes(pdata + 0x1C4, &orig).is_ok() {
+                restored += 1;
+            }
+        }
+        Ok(format!("已恢复 {restored} 名球员的默认比赛风格"))
     }
 
     // ============================================================
@@ -973,6 +1046,15 @@ impl Trainer {
     ) -> Result<String> {
         let p = self.proc()?;
         catalog.apply_write(&p, &self.cfg, player_id, patch)
+    }
+
+    pub fn restore_tdb_player(
+        &self,
+        catalog: &mut PlayerCatalog,
+        player_id: u32,
+    ) -> Result<(usize, String)> {
+        let p = self.proc()?;
+        catalog.restore_player(&p, player_id)
     }
 
     pub fn write_career_batch(

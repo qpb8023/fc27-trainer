@@ -464,6 +464,15 @@ pub struct CareerBatchWrite {
     pub boost_club_rating: bool,      // 俱乐部估值/盈利/青训评级拉满 (teams)
 }
 
+/// 单个球员修改前的 TDB 原始字节快照，用于一键恢复默认数据/风格
+#[derive(Clone)]
+struct TdbPlayerBackup {
+    player_row: usize,
+    player_bytes: Vec<u8>,
+    link_backup: Option<(usize, Vec<u8>)>,
+    snapshot: TdbPlayer,
+}
+
 pub struct PlayerCatalog {
     pub players_table: TdbTable,
     pub links_table: Option<TdbTable>,
@@ -474,6 +483,7 @@ pub struct PlayerCatalog {
     pub career_team: Option<(i32, String)>,
     pub youth_player_ids: Vec<u32>,
     team_rows: HashMap<i32, usize>,
+    player_backups: HashMap<u32, TdbPlayerBackup>,
 }
 
 impl PlayerCatalog {
@@ -743,6 +753,7 @@ impl PlayerCatalog {
             career_team,
             youth_player_ids,
             team_rows,
+            player_backups: HashMap::new(),
         })
     }
 
@@ -765,6 +776,34 @@ impl PlayerCatalog {
         out
     }
 
+    /// 检查某球员是否已有修改前备份
+    pub fn has_player_backup(&self, player_id: u32) -> bool {
+        self.player_backups.contains_key(&player_id)
+    }
+
+    /// 将单个球员的 TDB 内存行按字节恢复到首次修改前的原始状态（含比赛风格/位置/能力/状态）
+    pub fn restore_player(&mut self, p: &GameProcess, player_id: u32) -> Result<(usize, String)> {
+        let bk = self
+            .player_backups
+            .remove(&player_id)
+            .ok_or_else(|| anyhow!("该球员 (ID={player_id}) 本次会话尚未修改过，无需恢复"))?;
+        p.write_bytes(
+            self.players_table.record_buf_addr + bk.player_row * self.players_table.record_size,
+            &bk.player_bytes,
+        )?;
+        if let (Some((lrow, lbytes)), Some(lt)) = (bk.link_backup, self.links_table.as_ref()) {
+            let _ = p.write_bytes(lt.record_buf_addr + lrow * lt.record_size, &lbytes);
+        }
+        let name = bk.snapshot.name.clone();
+        let idx = self
+            .players
+            .iter()
+            .position(|pl| pl.player_id == player_id)
+            .ok_or_else(|| anyhow!("找不到 player_id={player_id}"))?;
+        self.players[idx] = bk.snapshot;
+        Ok((idx, format!("已恢复球员 {name} (ID {player_id}) 的原始默认数据与比赛风格")))
+    }
+
     /// 直接写回单个球员的实时内存数据
     pub fn apply_write(
         &mut self,
@@ -779,6 +818,34 @@ impl PlayerCatalog {
             .position(|pl| pl.player_id == player_id)
             .ok_or_else(|| anyhow!("内存球员库中找不到 player_id={player_id}"))?;
         let row = self.players[idx].row_index;
+
+        // 首次修改前自动备份原始 TDB 行字节 (players + teamplayerlinks)，支持一键恢复默认
+        if !self.player_backups.contains_key(&player_id) {
+            let mut p_bytes = vec![0u8; self.players_table.record_size];
+            if p.read_bytes(
+                self.players_table.record_buf_addr + row * self.players_table.record_size,
+                &mut p_bytes,
+            )
+            .is_ok()
+            {
+                let link_backup = self.players[idx].link_row.and_then(|lrow| {
+                    let lt = self.links_table.as_ref()?;
+                    let mut l_bytes = vec![0u8; lt.record_size];
+                    p.read_bytes(lt.record_buf_addr + lrow * lt.record_size, &mut l_bytes).ok()?;
+                    Some((lrow, l_bytes))
+                });
+                self.player_backups.insert(
+                    player_id,
+                    TdbPlayerBackup {
+                        player_row: row,
+                        player_bytes: p_bytes,
+                        link_backup,
+                        snapshot: self.players[idx].clone(),
+                    },
+                );
+            }
+        }
+
         let pt = &self.players_table;
         let db = &cfg.database;
         let mut changes = Vec::new();

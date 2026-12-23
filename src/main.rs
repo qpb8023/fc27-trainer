@@ -580,7 +580,7 @@ impl TrainerApp {
                     .child(
                         button(
                             "timer",
-                            if frozen { "⏸ 比赛时间：已冻结 [F1]" } else { "▶ 冻结比赛时间 [F1]" },
+                            if frozen { "▶ 解除冻结比赛时间 [F1]" } else { "⏸ 冻结比赛时间 [F1]" },
                             frozen,
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -592,9 +592,28 @@ impl TrainerApp {
                         })),
                     )
                     .child(
+                        button("unfreeze_force", "🔓 强制解冻时间", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let r = this.trainer.set_timer_frozen(false).map(|_| "已强制解除比赛时间冻结");
+                                this.report(r);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
                         danger_button("end_half", "⏭ 一键结束当前半场 [F4]", false).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
                                 let r = this.trainer.trigger_half_end();
+                                this.report(r);
+                                this.refresh_match_status();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        danger_button("reset_all_match", "🔄 一键恢复本场全部默认", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let r = this.trainer.reset_all_match_mods();
                                 this.report(r);
                                 this.refresh_match_status();
                                 cx.notify();
@@ -760,6 +779,22 @@ impl TrainerApp {
                                 cx.notify();
                             },
                         )),
+                    )
+                    .child(
+                        button(
+                            "restore_ps",
+                            if self.trainer.playstyles_modified() {
+                                "↩ 恢复全队默认风格"
+                            } else {
+                                "↩ 恢复默认风格"
+                            },
+                            self.trainer.playstyles_modified(),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.restore_playstyles_in_match();
+                            this.report(r);
+                            cx.notify();
+                        })),
                     ),
             )
             .child(delta_row);
@@ -1359,6 +1394,10 @@ impl TrainerApp {
                 })),
             );
 
+        let has_tdb_bk = self
+            .catalog
+            .as_ref()
+            .is_some_and(|c| c.has_player_backup(self.player_id()));
         let actions = row()
             .child(button("write_tdb_mem", "🔥 直接写入游戏内存 TDB (立即生效)", true).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
@@ -1376,6 +1415,29 @@ impl TrainerApp {
                     cx.notify();
                 },
             )))
+            .child(
+                danger_button("restore_tdb_pl", "↩ 恢复该球员默认数据(含风格)", has_tdb_bk).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        let pid = this.player_id();
+                        if pid == 0 {
+                            this.push_log("❌ 请先选择球员");
+                        } else {
+                            let res = match this.catalog.as_mut() {
+                                Some(cat) => this.trainer.restore_tdb_player(cat, pid),
+                                None => Err(anyhow::anyhow!("内存数据库未就绪")),
+                            };
+                            match res {
+                                Ok((idx, msg)) => {
+                                    this.load_player_into_editor(idx);
+                                    this.push_log(msg);
+                                }
+                                Err(e) => this.push_log(format!("❌ {e}")),
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
             .child(button("inject_ps2", "⚡ 局内实时注入我方场上全员", false).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     let n: Vec<u32> = this.sel_styles.iter().copied().collect();
@@ -1385,6 +1447,15 @@ impl TrainerApp {
                     cx.notify();
                 },
             )))
+            .child(
+                button("restore_ps2", "↩ 恢复局内默认风格", self.trainer.playstyles_modified()).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.restore_playstyles_in_match();
+                        this.report(r);
+                        cx.notify();
+                    }),
+                ),
+            )
             .child(button("clr_pl", "清空勾选", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.sel_styles.clear();
                 this.sel_styles_plus.clear();
