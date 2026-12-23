@@ -230,6 +230,24 @@ fn query_fifa_db_via_service_locator(p: &GameProcess) -> Option<u64> {
     is_valid_ptr(fifa_db).then_some(fifa_db)
 }
 
+/// 读写当前已加载生涯存档的 `CareerConfig->MAX_SQUAD_SIZE` (hub[0x32] @ +0x658 -> +0x58, 默认 52)
+/// 返回写入前的原始值 (None 表示尚未进入生涯存档)
+pub fn set_live_career_max_squad_size(p: &GameProcess, max_size: i32) -> Option<i32> {
+    const CAREER_HUB_KEY: u32 = 0x1DE0_76A5;
+    let svc = query_service_locator(p, CAREER_HUB_KEY)?;
+    let hub: u64 = p.read(svc + 0x18).ok()?;
+    if !is_valid_ptr(hub) {
+        return None;
+    }
+    let cc = CareerLiveManagers::get_mgr(p, hub as usize, 0x32)?;
+    let old = p.read::<i32>(cc + 0x58).ok()?;
+    if !(18..=500).contains(&old) {
+        return None;
+    }
+    p.write::<i32>(cc + 0x58, max_size).ok()?;
+    Some(old)
+}
+
 /// 生涯模式实时 C++ 管理器句柄 (通过 ServiceLocator key=0x1DE076A5 -> hub = *(svc+0x18) 定位)
 /// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
 struct CareerLiveManagers {

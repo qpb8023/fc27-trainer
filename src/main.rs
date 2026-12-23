@@ -1897,27 +1897,45 @@ impl TrainerApp {
             )));
 
         let unlock_xfer = self.trainer.unlock_transfers_enabled;
-        let transfer_panel = panel("🤝 生涯转会 & 自由球员签约限制解除 (实时内存 Hook，无需重载存档)")
+        let squad_cap = self.trainer.squad_cap_expanded;
+        let transfer_panel = panel("🤝 生涯转会 / 签约 & 球队人数上限解除 (实时内存 Hook，无需重载存档)")
             .child(
-                row().child(
-                    button(
-                        "unlock_xfer",
-                        if unlock_xfer {
-                            "🔓 去掉转会/签约限制 (任意球队签自由传奇/球星)：开启"
-                        } else {
-                            "🔓 去掉转会/签约限制 (无视不愿加盟 / 联赛过低 / 严格转会)"
-                        },
-                        unlock_xfer,
+                row()
+                    .child(
+                        button(
+                            "unlock_xfer",
+                            if unlock_xfer {
+                                "🔓 去掉转会/签约限制 (任意球队签自由传奇/球星)：开启"
+                            } else {
+                                "🔓 去掉转会/签约限制 (无视不愿加盟 / 联赛过低 / 严格转会)"
+                            },
+                            unlock_xfer,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_unlock_transfers(!unlock_xfer);
+                            this.report(r);
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let r = this.trainer.set_unlock_transfers(!unlock_xfer);
-                        this.report(r);
-                        cx.notify();
-                    })),
-                ),
+                    .child(
+                        button(
+                            "expand_squad_cap",
+                            if squad_cap {
+                                "👥 扩充球队人数上限 (52 → 200人)：开启"
+                            } else {
+                                "👥 扩充球队人数上限 (52 → 200人)"
+                            },
+                            squad_cap,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_expand_squad_cap(!squad_cap);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "开启后：英乙等低级联赛也可直接接洽并签约自由传奇球员与任意豪门球星（绕过不愿加盟/联赛级别过低/严格转会/一人一城/死敌/核心不卖/刚加盟/谈判冷却/挑战限制），仅对我方俱乐部生效，CPU 仍遵守正常转会规则。",
+                "转会解锁：英乙等低级联赛也可直接签自由传奇与豪门球星（仅对我方生效）。人数扩充：解除 52 人签约上限且不会自动裁员；注意排兵布阵表(cm_teamsheets)引擎硬上限为 52 格，超出 52 人会保存在俱乐部阵容中心，若想全部上场建议同时卖掉/解约原队普通球员，并保留开启此开关读档。",
             ));
 
         let batch_panel = panel("🏆 生涯模式纯内存一键增强 (自动识别我方球队与青训，零 Live Editor 依赖)")

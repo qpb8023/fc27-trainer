@@ -12,7 +12,9 @@
 
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
-use crate::tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot};
+use crate::tdb::{
+    set_live_career_max_squad_size, CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot,
+};
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -100,6 +102,8 @@ pub struct Trainer {
     bus_hook: Option<(usize, usize)>,
     // 生涯模式去除转会/签约限制 Hook 备份 (可一键完全还原)
     transfer_unlock: Option<TransferUnlockState>,
+    // 生涯模式扩充球队人数上限 (52 -> 200) + GetTeamPlayerAt 越界保护 Hook
+    squad_cap_state: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     unlimited_subs_flag: Arc<AtomicBool>,
@@ -123,6 +127,7 @@ pub struct Trainer {
     // Cat 1 进阶玩法状态追踪
     pub bench_9_enabled: bool,
     pub unlock_transfers_enabled: bool,
+    pub squad_cap_expanded: bool,
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -146,6 +151,7 @@ impl Trainer {
             goal_hook: None,
             bus_hook: None,
             transfer_unlock: None,
+            squad_cap_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
@@ -161,6 +167,7 @@ impl Trainer {
             playstyle_backup: HashMap::new(),
             bench_9_enabled: false,
             unlock_transfers_enabled: false,
+            squad_cap_expanded: false,
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -235,6 +242,23 @@ impl Trainer {
                 self.unlock_transfers_enabled = true;
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的球队人数上限扩充 Hook
+        let cap_addr = p.module_base + SQUAD_CAP_LOADER_FALLBACK_RVA;
+        let cap_cave = p.module_base + SQUAD_CAP_CAVE_RVA;
+        let mut cur_cap = [0u8; 5];
+        if p.read_bytes(cap_addr, &mut cur_cap).is_ok() && cur_cap[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur_cap[1..5].try_into().unwrap());
+            if (cap_addr as i64 + 5 + rel as i64) as usize == cap_cave {
+                self.squad_cap_state = Some(TransferUnlockState {
+                    cave_addr: cap_cave,
+                    patches: vec![
+                        (cap_addr, SQUAD_CAP_LOADER_ORIG.to_vec()),
+                        (p.module_base + TEAM_PLAYER_AT_FALLBACK_RVA, TEAM_PLAYER_AT_ORIG.to_vec()),
+                    ],
+                });
+                self.squad_cap_expanded = true;
+            }
+        }
         let msg = format!(
             "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
@@ -263,6 +287,7 @@ impl Trainer {
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_unlock_transfers(false);
+        let _ = self.set_expand_squad_cap(false);
         let _ = self.set_camera_lookat(None);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
@@ -1319,6 +1344,134 @@ impl Trainer {
         Ok("转会/签约无限制已开启！已绕过「不愿加盟 / 联赛级别过低 / 严格转会 / 一人一城 / 死敌 / 核心不卖 / 刚加盟 / 挑战限制 / 屏蔽谈判」等全部限制，任意低级联赛球队皆可接洽自由传奇与球星（仅对玩家球队生效，关闭可一键还原）".into())
     }
 
+    // ============================================================
+    // 16d. 生涯模式扩充球队人数上限 (52 -> 200) + 52人固定缓存防越界保护
+    //      - 实时改写当前存档 CareerConfig (hub[0x32]+0x58, DEFAULTS/MAX_SQUAD_SIZE) = 200
+    //        同步解除 CheckSquadFull (0x7EF8374)、TrimExcessPlayers (0x7C389B0)、GetMaxSquadSize (0x7FB9964)
+    //      - Hook CareerConfig 加载点 (0x7BD5617): 重新读档或新开档也自动保持 200
+    //      - Hook GetTeamPlayerAt (0x7B65929): 索引 >= 52 时自动回退动态 TeamContainer，防止读取 52 人排序缓存越界
+    // ============================================================
+    pub fn set_expand_squad_cap(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.squad_cap_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(st.cave_addr, &[0u8; 0x50]);
+            }
+            let live = set_live_career_max_squad_size(&p, 52);
+            self.squad_cap_expanded = false;
+            return Ok(match live {
+                Some(_) => "已关闭球队人数上限扩充，恢复默认 52 人上限".into(),
+                None => "已关闭球队人数上限扩充并还原默认规则".into(),
+            });
+        }
+
+        const EXPANDED_MAX_SQUAD: i32 = 200;
+        if self.squad_cap_state.is_some() {
+            let _ = set_live_career_max_squad_size(&p, EXPANDED_MAX_SQUAD);
+            self.squad_cap_expanded = true;
+            return Ok("球队人数上限扩充 (52 → 200) 已处于开启状态".into());
+        }
+
+        let cave_base = p.module_base + SQUAD_CAP_CAVE_RVA;
+        let loader_addr = p
+            .aob_scan(SQUAD_CAP_LOADER_SIG)
+            .map(|h| h + 12)
+            .unwrap_or(p.module_base + SQUAD_CAP_LOADER_FALLBACK_RVA);
+        let player_at_addr = p
+            .aob_scan(TEAM_PLAYER_AT_SIG)
+            .map(|h| h + 5)
+            .unwrap_or(p.module_base + TEAM_PLAYER_AT_FALLBACK_RVA);
+
+        let check_orig = |addr: usize, expected: &[u8], name: &str| -> Result<()> {
+            let mut cur = vec![0u8; expected.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur != expected {
+                bail!("球队人数上限 Hook 点 {name} ({addr:#X}) 字节不匹配: {cur:02X?}");
+            }
+            Ok(())
+        };
+        check_orig(loader_addr, &SQUAD_CAP_LOADER_ORIG, "CareerConfig.MAX_SQUAD_SIZE")?;
+        check_orig(player_at_addr, &TEAM_PLAYER_AT_ORIG, "GetTeamPlayerAt")?;
+
+        let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - from_end as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("球队人数上限代码洞穴偏移超出 rel32 范围"))?
+                .to_le_bytes())
+        };
+
+        let mut cave = [0x90u8; 0x50];
+
+        // 1) Cave+0x00: CareerConfig 加载时强制写入 MAX_SQUAD_SIZE = 200
+        {
+            let base = cave_base;
+            let mut c = Vec::with_capacity(16);
+            c.extend_from_slice(&[0xC7, 0x47, 0x58]); // mov dword ptr [rdi+0x58], imm32
+            c.extend_from_slice(&EXPANDED_MAX_SQUAD.to_le_bytes());
+            c.extend_from_slice(&[0x48, 0x8B, 0xCB]); // mov rcx, rbx
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loader_addr + 6)?); // -> 0x7BD561D
+            cave[0x00..c.len()].copy_from_slice(&c);
+        }
+
+        // 2) Cave+0x20: GetTeamPlayerAt (0x7B65929) 越界保护 — 索引 >= 52 自动改走动态容器
+        {
+            let base = cave_base + 0x20;
+            let mut c = Vec::with_capacity(24);
+            c.extend_from_slice(&[0x84, 0xC0]); // test al, al
+            c.extend_from_slice(&[0x74, 0x0E]); // je .dynamic (+14 -> +18)
+            c.extend_from_slice(&[0x83, 0xFF, 0x34]); // cmp edi, 52
+            c.extend_from_slice(&[0x73, 0x09]); // jae .dynamic (+9 -> +18)
+            c.extend_from_slice(&[0x44, 0x8D, 0x4B, 0xFF]); // lea r9d, [rbx-1]
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, player_at_addr + 8)?); // -> 0x7B65931
+            // .dynamic (+18):
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, player_at_addr + 0x21)?); // -> 0x7B6594A
+            cave[0x20..0x20 + c.len()].copy_from_slice(&c);
+        }
+
+        p.make_rwx(cave_base, 0x80)?;
+        p.write_bytes(cave_base, &cave)?;
+
+        let make_jmp = |addr: usize, target: usize, len: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0x90u8; len];
+            buf[0] = 0xE9;
+            buf[1..5].copy_from_slice(&rel32(addr + 5, target)?);
+            Ok(buf)
+        };
+
+        let plan = vec![
+            (loader_addr, SQUAD_CAP_LOADER_ORIG.to_vec(), make_jmp(loader_addr, cave_base, 6)?),
+            (player_at_addr, TEAM_PLAYER_AT_ORIG.to_vec(), make_jmp(player_at_addr, cave_base + 0x20, 8)?),
+        ];
+        let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+        for (addr, orig, patch) in plan {
+            if let Err(e) = p.patch_code(addr, &patch) {
+                for (ra, ro) in applied.into_iter().rev() {
+                    let _ = p.patch_code(ra, &ro);
+                }
+                return Err(e);
+            }
+            applied.push((addr, orig));
+        }
+
+        let live = set_live_career_max_squad_size(&p, EXPANDED_MAX_SQUAD);
+        self.squad_cap_state = Some(TransferUnlockState { cave_addr: cave_base, patches: applied });
+        self.squad_cap_expanded = true;
+        let live_note = match live {
+            Some(old) => format!("当前存档已即时生效 ({old} → {EXPANDED_MAX_SQUAD})"),
+            None => format!("已预开启，载入生涯存档后自动生效 (→ {EXPANDED_MAX_SQUAD})"),
+        };
+        Ok(format!(
+            "球队人数上限已扩充至 {EXPANDED_MAX_SQUAD} 人（{live_note}，已加防越界保护！提示：游戏排兵布阵表 cm_teamsheets 引擎硬上限为 52 格，超出 52 人的球员会完整保留在俱乐部阵容中心，若想全部上场可先解约/卖掉原队低能球员腾出 52 格）"
+        ))
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
@@ -1627,6 +1780,18 @@ const CANBUY_CHAL_SIG: &str = "FF 50 10 84 C0 75 0A B8 12 00 00 00 E9 10 04 00 0
 const CANBUY_CHAL_FALLBACK_RVA: usize = 0x7EF_77C5;
 const CANBUY_CHAL_ORIG: [u8; 2] = [0x75, 0x0A];
 const CANBUY_BLK_ORIG: [u8; 2] = [0x74, 0x09];
+
+// 生涯模式球队人数上限扩充 (52 -> 200) + GetTeamPlayerAt 防越界 Hook (FC27.exe+0x8C36980..0x8C369D0)
+const SQUAD_CAP_CAVE_RVA: usize = 0x8C3_6980;
+const SQUAD_CAP_LOADER_SIG: &str =
+    "E8 B8 27 F2 F8 48 8D 15 99 65 50 03 89 47 58 48 8B CB E8 A6 27 F2 F8";
+const SQUAD_CAP_LOADER_FALLBACK_RVA: usize = 0x7BD_5617;
+const SQUAD_CAP_LOADER_ORIG: [u8; 6] = [0x89, 0x47, 0x58, 0x48, 0x8B, 0xCB];
+
+const TEAM_PLAYER_AT_SIG: &str =
+    "E8 87 24 00 00 84 C0 74 1D 44 8D 4B FF 44 8B C6 49 8B D6 E8 28 07 00 00";
+const TEAM_PLAYER_AT_FALLBACK_RVA: usize = 0x7B6_5929;
+const TEAM_PLAYER_AT_ORIG: [u8; 8] = [0x84, 0xC0, 0x74, 0x1D, 0x44, 0x8D, 0x4B, 0xFF];
 
 // SubSys (*(mg+0xF88) + team*0x39F0) 换人限制 8 处核心计数偏移
 const SUB_COUNTER_OFFS: [usize; 8] = [
