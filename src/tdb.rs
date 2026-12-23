@@ -896,6 +896,20 @@ impl TdbClient {
     }
 }
 
+pub const FREE_AGENTS_TEAM_ID: i32 = 111592;
+const NON_CLUB_LEAGUES: &[i32] = &[78, 2136, 2255];
+const SPECIAL_TEAM_IDS: &[i32] = &[131368, 131680];
+
+#[derive(Debug, Clone)]
+pub struct TdbTeam {
+    pub team_id: i32,
+    pub name: String,
+    pub is_free_agent: bool,
+    pub is_national: bool,
+    pub is_special: bool,
+    pub search_key: String,
+}
+
 pub const ROLE_FIELDS: [&str; 9] = [
     "role1", "role2", "role3", "role4", "role5", "role6", "role7", "role8", "role9",
 ];
@@ -1148,17 +1162,36 @@ struct TdbPlayerBackup {
     snapshot: TdbPlayer,
 }
 
+/// 批量转会前的 TDB 原始字节快照，用于一键无损撤销上次批量转会
+#[derive(Clone)]
+struct TransferBatchUndo {
+    link_rows: Vec<(usize, Vec<u8>)>,
+    player_rows: Vec<(usize, Vec<u8>)>,
+    cm_sheet_rows: Vec<(usize, Vec<u8>)>,
+    def_sheet_rows: Vec<(usize, Vec<u8>)>,
+    loan_rows: Vec<(usize, Vec<u8>)>,
+    player_meta: Vec<(usize, i32, String)>, // (catalog_idx, old_team_id, old_team_name)
+    target_team_name: String,
+    transferred_count: usize,
+    touched_career_team: bool,
+}
+
 pub struct PlayerCatalog {
     pub players_table: TdbTable,
     pub links_table: Option<TdbTable>,
     pub teams_table: Option<TdbTable>,
     pub youth_table: Option<TdbTable>,
+    pub cm_teamsheets_table: Option<TdbTable>,
+    pub default_teamsheets_table: Option<TdbTable>,
+    pub loans_table: Option<TdbTable>,
     pub players: Vec<TdbPlayer>,
+    pub teams: Vec<TdbTeam>,
     pub total_tables: usize,
     pub career_team: Option<(i32, String)>,
     pub youth_player_ids: Vec<u32>,
     team_rows: HashMap<i32, usize>,
     player_backups: HashMap<u32, TdbPlayerBackup>,
+    last_transfer_undo: Option<TransferBatchUndo>,
 }
 
 impl PlayerCatalog {
@@ -1247,9 +1280,45 @@ impl PlayerCatalog {
             }
         }
 
+        // 2a. 加载 leagues & leagueteamlinks 以区分正式俱乐部 vs 国家队/特殊全明星队
+        let mut national_leagues: HashSet<i32> = HashSet::from([78, 2136]);
+        if let Ok(lt) = client.open_table(p, "leagues") {
+            if let Ok(f_lid) = lt.field("leagueid") {
+                let f_lvl = lt.field("level").ok();
+                if let Ok(buf) = lt.read_all_rows(p) {
+                    for row in 0..lt.total_records {
+                        let lid = TdbTable::get_int_local(&buf, lt.record_size, row, f_lid);
+                        let lvl = f_lvl
+                            .map(|f| TdbTable::get_int_local(&buf, lt.record_size, row, f))
+                            .unwrap_or(0);
+                        if lid > 0 && lvl == 5 {
+                            national_leagues.insert(lid);
+                        }
+                    }
+                }
+            }
+        }
+        let mut team_league: HashMap<i32, i32> = HashMap::with_capacity(2048);
+        if let Ok(ltl) = client.open_table(p, "leagueteamlinks") {
+            if let (Ok(f_tid), Ok(f_lid)) = (ltl.field("teamid"), ltl.field("leagueid")) {
+                if let Ok(buf) = ltl.read_all_rows(p) {
+                    for row in 0..ltl.total_records {
+                        let tid = TdbTable::get_int_local(&buf, ltl.record_size, row, f_tid);
+                        let lid = TdbTable::get_int_local(&buf, ltl.record_size, row, f_lid);
+                        if tid > 0 && lid > 0 {
+                            team_league.insert(tid, lid);
+                        }
+                    }
+                }
+            }
+        }
+
         // 2b. 自动从 cm_teamsheets 识别当前生涯模式我方球队 ID
+        let cm_teamsheets_table = client.open_table(p, "cm_teamsheets").ok();
+        let default_teamsheets_table = client.open_table(p, "default_teamsheets").ok();
+        let loans_table = client.open_table(p, "playerloans").ok();
         let mut career_team: Option<(i32, String)> = None;
-        if let Ok(cm) = client.open_table(p, "cm_teamsheets") {
+        if let Some(ref cm) = cm_teamsheets_table {
             if let Ok(f_tid) = cm.field("teamid") {
                 if let Ok(buf) = cm.read_all_rows(p) {
                     for row in 0..cm.total_records {
@@ -1283,9 +1352,77 @@ impl PlayerCatalog {
             }
         }
 
-        // 3. 加载 teamplayerlinks (playerid -> (teamid, link_row, form, injury))
+        // 构造可选球队目录 (供批量转会选择目标球队)
+        let classify_team = |tid: i32| -> (i32, bool, bool, bool) {
+            let lid = team_league.get(&tid).copied().unwrap_or(0);
+            let is_fa = tid == FREE_AGENTS_TEAM_ID;
+            let is_nat = national_leagues.contains(&lid);
+            let is_spec = (!is_fa && lid == 382)
+                || NON_CLUB_LEAGUES.contains(&lid)
+                || SPECIAL_TEAM_IDS.contains(&tid);
+            (lid, is_fa, is_nat, is_spec)
+        };
+
+        let mut teams: Vec<TdbTeam> = Vec::with_capacity(team_names.len() + 1);
+        let mut seen_fa = false;
+        for (&tid, raw_name) in &team_names {
+            let (_lid, is_fa, is_nat, is_spec) = classify_team(tid);
+            if is_fa {
+                seen_fa = true;
+            }
+            let display_name = if is_fa {
+                "自由球员".to_string()
+            } else {
+                raw_name.clone()
+            };
+            let search_key = if is_fa {
+                format!("自由球员 free agents {} {}", raw_name.to_lowercase(), tid)
+            } else {
+                format!("{} {}", display_name.to_lowercase(), tid)
+            };
+            teams.push(TdbTeam {
+                team_id: tid,
+                name: display_name,
+                is_free_agent: is_fa,
+                is_national: is_nat,
+                is_special: is_spec,
+                search_key,
+            });
+        }
+        if !seen_fa {
+            teams.push(TdbTeam {
+                team_id: FREE_AGENTS_TEAM_ID,
+                name: "自由球员".into(),
+                is_free_agent: true,
+                is_national: false,
+                is_special: false,
+                search_key: format!("自由球员 free agents {FREE_AGENTS_TEAM_ID}"),
+            });
+        }
+        let career_tid_opt = career_team.as_ref().map(|(tid, _)| *tid);
+        teams.sort_by(|a, b| {
+            let rank = |t: &TdbTeam| -> u8 {
+                if career_tid_opt == Some(t.team_id) {
+                    0
+                } else if t.is_free_agent {
+                    1
+                } else if !t.is_national && !t.is_special {
+                    2
+                } else {
+                    3
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.team_id.cmp(&b.team_id))
+        });
+
+        // 3. 加载 teamplayerlinks (playerid -> (teamid, link_row, form, injury, priority))
+        // 关键：球星可能同时有俱乐部、国家队(league 78/2136)、全明星/特殊队(2255/382)多条链接，
+        // 必须优先命中 生涯球队 > 常规俱乐部 > 自由球员(111592) > 其它，绝不误改国家队行！
         let links_table = client.open_table(p, "teamplayerlinks").ok();
-        let mut player_link: HashMap<u32, (i32, usize, i32, i32)> = HashMap::with_capacity(32768);
+        let mut player_link: HashMap<u32, (i32, usize, i32, i32, u8)> = HashMap::with_capacity(32768);
         if let Some(ref lt) = links_table {
             if let (Ok(f_pid), Ok(f_tid)) = (lt.field("playerid"), lt.field("teamid")) {
                 let f_form = lt.field("form").ok();
@@ -1297,10 +1434,24 @@ impl PlayerCatalog {
                         if pid > 0 && tid > 0 {
                             let fm = f_form.map(|f| TdbTable::get_int_local(&buf, lt.record_size, row, f)).unwrap_or(3);
                             let inj = f_inj.map(|f| TdbTable::get_int_local(&buf, lt.record_size, row, f)).unwrap_or(0);
-                            // 优先匹配当前生涯球队的 link 记录
-                            let is_career_club = career_team.as_ref().is_some_and(|(ct, _)| *ct == tid);
-                            if is_career_club || !player_link.contains_key(&(pid as u32)) {
-                                player_link.insert(pid as u32, (tid, row, fm, inj));
+                            let (lid, is_fa, is_nat, is_spec) = classify_team(tid);
+                            let prio: u8 = if career_tid_opt == Some(tid) {
+                                4
+                            } else if !is_fa && !is_nat && !is_spec && lid > 0 {
+                                3
+                            } else if is_fa {
+                                2
+                            } else if !is_nat && !is_spec {
+                                1
+                            } else {
+                                0
+                            };
+                            let replace = match player_link.get(&(pid as u32)) {
+                                Some(&(_, _, _, _, old_prio)) => prio > old_prio,
+                                None => true,
+                            };
+                            if replace {
+                                player_link.insert(pid as u32, (tid, row, fm, inj, prio));
                             }
                         }
                     }
@@ -1366,12 +1517,16 @@ impl PlayerCatalog {
 
             let (team_id, link_row, form, injury) = player_link
                 .get(&pid_u)
-                .map(|&(tid, lrow, fm, inj)| (tid, Some(lrow), fm, inj))
+                .map(|&(tid, lrow, fm, inj, _)| (tid, Some(lrow), fm, inj))
                 .unwrap_or((0, None, 3, 0));
-            let team_name = team_names
-                .get(&team_id)
-                .cloned()
-                .unwrap_or_else(|| if team_id > 0 { format!("Team #{team_id}") } else { "自由球员".into() });
+            let team_name = if team_id == FREE_AGENTS_TEAM_ID || team_id == 0 {
+                "自由球员".into()
+            } else {
+                team_names
+                    .get(&team_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Team #{team_id}"))
+            };
 
             let overall = f_ovr.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
             let potential = f_pot.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
@@ -1398,7 +1553,11 @@ impl PlayerCatalog {
                     .unwrap_or(0)
             });
 
-            let search_key = format!("{} {} {}", full_name.to_lowercase(), team_name.to_lowercase(), pid_u);
+            let search_key = if team_id == FREE_AGENTS_TEAM_ID || team_id == 0 {
+                format!("{} 自由球员 free agents {}", full_name.to_lowercase(), pid_u)
+            } else {
+                format!("{} {} {}", full_name.to_lowercase(), team_name.to_lowercase(), pid_u)
+            };
             players.push(TdbPlayer {
                 row_index: row,
                 link_row,
@@ -1430,13 +1589,57 @@ impl PlayerCatalog {
             links_table,
             teams_table,
             youth_table,
+            cm_teamsheets_table,
+            default_teamsheets_table,
+            loans_table,
             players,
+            teams,
             total_tables: client.num_tables,
             career_team,
             youth_player_ids,
             team_rows,
             player_backups: HashMap::new(),
+            last_transfer_undo: None,
         })
+    }
+
+    pub fn team_display_name(&self, team_id: i32) -> String {
+        if team_id == FREE_AGENTS_TEAM_ID {
+            return "自由球员".into();
+        }
+        self.teams
+            .iter()
+            .find(|t| t.team_id == team_id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| format!("Team #{team_id}"))
+    }
+
+    /// 搜索可供转会的俱乐部/自由球员 (默认过滤国家队与全明星特殊队)
+    pub fn search_transfer_teams(&self, query: &str, limit: usize) -> Vec<&TdbTeam> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut out = Vec::with_capacity(limit);
+        for t in &self.teams {
+            if t.is_national || t.is_special {
+                continue;
+            }
+            if terms.is_empty() || terms.iter().all(|q| t.search_key.contains(q)) {
+                out.push(t);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn last_transfer_summary(&self) -> Option<(usize, &str)> {
+        self.last_transfer_undo
+            .as_ref()
+            .map(|u| (u.transferred_count, u.target_team_name.as_str()))
     }
 
     #[allow(dead_code)]
@@ -2089,6 +2292,427 @@ impl PlayerCatalog {
             bail!("请先勾选至少一项生涯强化选项");
         }
         Ok(summary.join(" | "))
+    }
+
+    /// TDB 内存批量球员转会 (同步更新 teamplayerlinks + cm_teamsheets + default_teamsheets + playerloans + 合同防到期保护，支持一键无损撤销)
+    pub fn batch_transfer_players(
+        &mut self,
+        p: &GameProcess,
+        player_ids: &[u32],
+        target_team_id: i32,
+    ) -> Result<String> {
+        if player_ids.is_empty() {
+            bail!("请先勾选至少一名要转会的球员");
+        }
+        if target_team_id <= 0 {
+            bail!("无效的目标球队 ID: {target_team_id}");
+        }
+        let lt = self
+            .links_table
+            .as_ref()
+            .ok_or_else(|| anyhow!("内存 TDB 未加载 teamplayerlinks 表，无法执行转会"))?;
+        if lt.field("teamid").is_err() {
+            bail!("teamplayerlinks 缺少 teamid 字段");
+        }
+
+        let target_team_name = self.team_display_name(target_team_id);
+        let is_to_fa = target_team_id == FREE_AGENTS_TEAM_ID;
+
+        // 去重并保持顺序
+        let mut unique_pids = Vec::with_capacity(player_ids.len());
+        let mut seen = HashSet::with_capacity(player_ids.len());
+        for &pid in player_ids {
+            if seen.insert(pid) {
+                unique_pids.push(pid);
+            }
+        }
+
+        // 读取目标球队已占用的球衣号码，避免撞号
+        let mut used_jerseys: HashSet<i32> = HashSet::new();
+        if !is_to_fa {
+            if let (Ok(f_tid), Ok(f_jn), Ok(lbuf)) = (lt.field("teamid"), lt.field("jerseynumber"), lt.read_all_rows(p)) {
+                for r in 0..lt.total_records {
+                    if TdbTable::get_int_local(&lbuf, lt.record_size, r, f_tid) == target_team_id {
+                        let jn = TdbTable::get_int_local(&lbuf, lt.record_size, r, f_jn);
+                        if (1..=99).contains(&jn) {
+                            used_jerseys.insert(jn);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 建立 cm_teamsheets / default_teamsheets 的 teamid -> rows 索引
+        let build_sheet_index = |tbl: Option<&TdbTable>| -> HashMap<i32, Vec<usize>> {
+            let mut map: HashMap<i32, Vec<usize>> = HashMap::new();
+            if let Some(t) = tbl {
+                if let (Ok(f_tid), Ok(buf)) = (t.field("teamid"), t.read_all_rows(p)) {
+                    for r in 0..t.total_records {
+                        let tid = TdbTable::get_int_local(&buf, t.record_size, r, f_tid);
+                        if tid > 0 {
+                            map.entry(tid).or_default().push(r);
+                        }
+                    }
+                }
+            }
+            map
+        };
+        let cm_sheet_map = build_sheet_index(self.cm_teamsheets_table.as_ref());
+        let def_sheet_map = build_sheet_index(self.default_teamsheets_table.as_ref());
+
+        // 建立 playerloans 的 playerid -> rows 索引
+        let mut loan_map: HashMap<u32, Vec<usize>> = HashMap::new();
+        if let Some(ref loans) = self.loans_table {
+            if let (Ok(f_pid), Ok(buf)) = (loans.field("playerid"), loans.read_all_rows(p)) {
+                for r in 0..loans.total_records {
+                    let pid = TdbTable::get_int_local(&buf, loans.record_size, r, f_pid);
+                    if pid > 0 {
+                        loan_map.entry(pid as u32).or_default().push(r);
+                    }
+                }
+            }
+        }
+
+        // 原始行字节快照容器 (同一行只快照第一次修改前的原值，确保无损撤销)
+        let mut snap_links: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut snap_players: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut snap_cm_sheets: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut snap_def_sheets: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut snap_loans: HashMap<usize, Vec<u8>> = HashMap::new();
+
+        let snapshot_row = |tbl: &TdbTable, row: usize, store: &mut HashMap<usize, Vec<u8>>| -> Result<()> {
+            if !store.contains_key(&row) {
+                let mut raw = vec![0u8; tbl.record_size];
+                p.read_bytes(tbl.record_buf_addr + row * tbl.record_size, &mut raw)?;
+                store.insert(row, raw);
+            }
+            Ok(())
+        };
+
+        let slot_names: [String; 52] = std::array::from_fn(|i| format!("playerid{i}"));
+
+        // 从排兵布阵表移除球员：若原在首发 0..10，则用替补/储备最后一位顶替，防止首发出现 -1 空洞
+        let remove_from_sheet = |tbl: &TdbTable,
+                                 row: usize,
+                                 pid_i32: i32,
+                                 store: &mut HashMap<usize, Vec<u8>>| {
+            let mut slots = [-1i32; 52];
+            let mut found_idx = None;
+            let mut row_buf = vec![0u8; tbl.record_size + 8];
+            if p.read_bytes(tbl.record_buf_addr + row * tbl.record_size, &mut row_buf[..tbl.record_size])
+                .is_err()
+            {
+                return;
+            }
+            for i in 0..52 {
+                if let Ok(f) = tbl.field(&slot_names[i]) {
+                    let v = TdbTable::get_int_local(&row_buf, tbl.record_size, 0, f);
+                    slots[i] = v;
+                    if v == pid_i32 && found_idx.is_none() {
+                        found_idx = Some(i);
+                    }
+                }
+            }
+            let Some(pos) = found_idx else { return };
+            if snapshot_row(tbl, row, store).is_err() {
+                return;
+            }
+            if pos < 11 {
+                if let Some(sub_idx) = (11..52).rev().find(|&j| slots[j] > 0) {
+                    let sub_pid = slots[sub_idx];
+                    let _ = tbl.write_int_live(p, row, &slot_names[pos], sub_pid);
+                    let _ = tbl.write_int_live(p, row, &slot_names[sub_idx], -1);
+                    return;
+                }
+            }
+            let _ = tbl.write_int_live(p, row, &slot_names[pos], -1);
+        };
+
+        // 向目标球队排兵布阵表首个空位写入球员，返回 true=已加入/已在表中, false=52格已满
+        let add_to_sheet = |tbl: &TdbTable,
+                            row: usize,
+                            pid_i32: i32,
+                            store: &mut HashMap<usize, Vec<u8>>|
+         -> bool {
+            let mut row_buf = vec![0u8; tbl.record_size + 8];
+            if p.read_bytes(tbl.record_buf_addr + row * tbl.record_size, &mut row_buf[..tbl.record_size])
+                .is_err()
+            {
+                return false;
+            }
+            let mut first_empty = None;
+            for i in 0..52 {
+                if let Ok(f) = tbl.field(&slot_names[i]) {
+                    let v = TdbTable::get_int_local(&row_buf, tbl.record_size, 0, f);
+                    if v == pid_i32 {
+                        return true;
+                    }
+                    if v <= 0 && first_empty.is_none() {
+                        first_empty = Some(i);
+                    }
+                }
+            }
+            let Some(slot) = first_empty else { return false };
+            if snapshot_row(tbl, row, store).is_err() {
+                return false;
+            }
+            tbl.write_int_live(p, row, &slot_names[slot], pid_i32).is_ok()
+        };
+
+        let pick_free_jersey = |used: &mut HashSet<i32>| -> i32 {
+            for jn in 1..=99 {
+                if used.insert(jn) {
+                    return jn;
+                }
+            }
+            99
+        };
+
+        // 建立 player_id -> catalog idx 查找表
+        let pid_to_idx: HashMap<u32, usize> = self
+            .players
+            .iter()
+            .enumerate()
+            .map(|(i, pl)| (pl.player_id, i))
+            .collect();
+
+        let career_tid = self.career_team.as_ref().map(|(tid, _)| *tid);
+        let mut player_meta = Vec::new();
+        let mut transferred = 0usize;
+        let mut skipped_same = 0usize;
+        let mut skipped_no_link = 0usize;
+        let mut loans_cleared = 0usize;
+        let mut cm_full = 0usize;
+        let mut touched_career_team = false;
+
+        for pid in unique_pids {
+            let Some(&idx) = pid_to_idx.get(&pid) else {
+                continue;
+            };
+            let old_tid = self.players[idx].team_id;
+            if old_tid == target_team_id {
+                skipped_same += 1;
+                continue;
+            }
+            let Some(lrow) = self.players[idx].link_row else {
+                skipped_no_link += 1;
+                continue;
+            };
+
+            // 1. 修改 teamplayerlinks (teamid + position=29 储备席 + 唯一球衣号)
+            let lt = self.links_table.as_ref().unwrap();
+            snapshot_row(lt, lrow, &mut snap_links)?;
+            lt.write_int_live(p, lrow, "teamid", target_team_id)?;
+            if lt.field("position").is_ok() {
+                let _ = lt.write_int_live(p, lrow, "position", 29);
+            }
+            if lt.field("jerseynumber").is_ok() {
+                let jn = if is_to_fa { 99 } else { pick_free_jersey(&mut used_jerseys) };
+                let _ = lt.write_int_live(p, lrow, "jerseynumber", jn);
+            }
+
+            // 2. 加入俱乐部时的合同防到期/防退役保护
+            if !is_to_fa {
+                let prow = self.players[idx].row_index;
+                let pt = &self.players_table;
+                let mut pbuf = vec![0u8; pt.record_size + 8];
+                if p.read_bytes(pt.record_buf_addr + prow * pt.record_size, &mut pbuf[..pt.record_size])
+                    .is_ok()
+                {
+                    let cur_cvu = pt
+                        .field("contractvaliduntil")
+                        .ok()
+                        .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, 0, f));
+                    let cur_ret = pt
+                        .field("isretiring")
+                        .ok()
+                        .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, 0, f));
+                    let cur_wage = pt
+                        .field("wage")
+                        .ok()
+                        .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, 0, f));
+                    let need_cvu = cur_cvu.is_some_and(|v| v < 2030);
+                    let need_ret = cur_ret.is_some_and(|v| v != 0);
+                    let need_wage = cur_wage.is_some_and(|v| v <= 0);
+                    if need_cvu || need_ret || need_wage {
+                        let _ = snapshot_row(pt, prow, &mut snap_players);
+                        if need_cvu {
+                            let _ = pt.write_int_live(p, prow, "contractvaliduntil", 2031);
+                        }
+                        if need_ret {
+                            let _ = pt.write_int_live(p, prow, "isretiring", 0);
+                        }
+                        if need_wage {
+                            let _ = pt.write_int_live(p, prow, "wage", 5000);
+                        }
+                    }
+                }
+            }
+
+            // 3. 清除可能存在的租借关系 (playerloans)，防止赛季末被原母队召回
+            if let (Some(loans), Some(rows)) = (self.loans_table.as_ref(), loan_map.get(&pid)) {
+                for &r in rows {
+                    if snapshot_row(loans, r, &mut snap_loans).is_ok() {
+                        let _ = loans.write_int_live(p, r, "playerid", -1);
+                        if loans.field("teamidloanedfrom").is_ok() {
+                            let _ = loans.write_int_live(p, r, "teamidloanedfrom", -1);
+                        }
+                        loans_cleared += 1;
+                    }
+                }
+            }
+
+            // 4. 同步更新 cm_teamsheets 与 default_teamsheets
+            let pid_i32 = pid as i32;
+            if let Some(cm) = self.cm_teamsheets_table.as_ref() {
+                if let Some(old_rows) = cm_sheet_map.get(&old_tid) {
+                    for &r in old_rows {
+                        remove_from_sheet(cm, r, pid_i32, &mut snap_cm_sheets);
+                    }
+                }
+                if !is_to_fa {
+                    if let Some(new_rows) = cm_sheet_map.get(&target_team_id) {
+                        for &r in new_rows {
+                            if !add_to_sheet(cm, r, pid_i32, &mut snap_cm_sheets) {
+                                cm_full += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(def) = self.default_teamsheets_table.as_ref() {
+                if let Some(old_rows) = def_sheet_map.get(&old_tid) {
+                    for &r in old_rows {
+                        remove_from_sheet(def, r, pid_i32, &mut snap_def_sheets);
+                    }
+                }
+                if !is_to_fa {
+                    if let Some(new_rows) = def_sheet_map.get(&target_team_id) {
+                        for &r in new_rows {
+                            let _ = add_to_sheet(def, r, pid_i32, &mut snap_def_sheets);
+                        }
+                    }
+                }
+            }
+
+            // 5. 更新本地内存球员目录状态
+            let old_team_name = self.players[idx].team_name.clone();
+            player_meta.push((idx, old_tid, old_team_name));
+            self.players[idx].team_id = target_team_id;
+            self.players[idx].team_name = target_team_name.clone();
+            self.players[idx].search_key = if is_to_fa {
+                format!("{} 自由球员 free agents {}", self.players[idx].name.to_lowercase(), pid)
+            } else {
+                format!(
+                    "{} {} {}",
+                    self.players[idx].name.to_lowercase(),
+                    target_team_name.to_lowercase(),
+                    pid
+                )
+            };
+
+            if career_tid == Some(target_team_id) || career_tid == Some(old_tid) {
+                touched_career_team = true;
+            }
+            transferred += 1;
+        }
+
+        if transferred == 0 {
+            let mut reasons = Vec::new();
+            if skipped_same > 0 {
+                reasons.push(format!("{skipped_same} 人已在 {target_team_name}"));
+            }
+            if skipped_no_link > 0 {
+                reasons.push(format!("{skipped_no_link} 人缺少 teamplayerlinks 俱乐部链接"));
+            }
+            bail!(
+                "本次没有可执行的转会 ({})",
+                if reasons.is_empty() { "未匹配到有效球员".into() } else { reasons.join("，") }
+            );
+        }
+
+        self.last_transfer_undo = Some(TransferBatchUndo {
+            link_rows: snap_links.into_iter().collect(),
+            player_rows: snap_players.into_iter().collect(),
+            cm_sheet_rows: snap_cm_sheets.into_iter().collect(),
+            def_sheet_rows: snap_def_sheets.into_iter().collect(),
+            loan_rows: snap_loans.into_iter().collect(),
+            player_meta,
+            target_team_name: target_team_name.clone(),
+            transferred_count: transferred,
+            touched_career_team,
+        });
+
+        if touched_career_team {
+            let _ = CareerLiveManagers::trigger_dom_refresh(p);
+        }
+
+        let mut notes = Vec::new();
+        if skipped_same > 0 {
+            notes.push(format!("跳过已在目标队 {skipped_same} 人"));
+        }
+        if skipped_no_link > 0 {
+            notes.push(format!("无链接跳过 {skipped_no_link} 人"));
+        }
+        if loans_cleared > 0 {
+            notes.push(format!("已清除租借 {loans_cleared} 条"));
+        }
+        if cm_full > 0 {
+            notes.push(format!("⚠️ 排兵布阵表(52格)已满，{cm_full} 人仅写入球队名单"));
+        }
+        let extra = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", notes.join(" | "))
+        };
+        Ok(format!(
+            "🚚 批量转会成功！已将 {transferred} 名球员转会至 {target_team_name} (ID {target_team_id}){extra} — 切换阵容/球队管理页即可刷新显示，支持一键撤销"
+        ))
+    }
+
+    /// 一键无损撤销上一次 TDB 批量转会
+    pub fn undo_last_transfer_batch(&mut self, p: &GameProcess) -> Result<String> {
+        let undo = self
+            .last_transfer_undo
+            .take()
+            .ok_or_else(|| anyhow!("当前没有可撤销的批量转会记录"))?;
+
+        let restore_rows = |tbl: Option<&TdbTable>, rows: &[(usize, Vec<u8>)]| {
+            if let Some(t) = tbl {
+                for (row, bytes) in rows {
+                    let _ = p.write_bytes(t.record_buf_addr + row * t.record_size, bytes);
+                }
+            }
+        };
+        restore_rows(self.links_table.as_ref(), &undo.link_rows);
+        restore_rows(Some(&self.players_table), &undo.player_rows);
+        restore_rows(self.cm_teamsheets_table.as_ref(), &undo.cm_sheet_rows);
+        restore_rows(self.default_teamsheets_table.as_ref(), &undo.def_sheet_rows);
+        restore_rows(self.loans_table.as_ref(), &undo.loan_rows);
+
+        for (idx, old_tid, old_team_name) in undo.player_meta {
+            if let Some(pl) = self.players.get_mut(idx) {
+                pl.team_id = old_tid;
+                pl.team_name = old_team_name.clone();
+                pl.search_key = if old_tid == FREE_AGENTS_TEAM_ID || old_tid == 0 {
+                    format!("{} 自由球员 free agents {}", pl.name.to_lowercase(), pl.player_id)
+                } else {
+                    format!(
+                        "{} {} {}",
+                        pl.name.to_lowercase(),
+                        old_team_name.to_lowercase(),
+                        pl.player_id
+                    )
+                };
+            }
+        }
+        if undo.touched_career_team {
+            let _ = CareerLiveManagers::trigger_dom_refresh(p);
+        }
+        Ok(format!(
+            "↩ 已无损撤销上次批量转会（共 {} 名球员已恢复至转会至 {} 前的原俱乐部、球衣号、排兵布阵表与租借状态）",
+            undo.transferred_count, undo.target_team_name
+        ))
     }
 }
 

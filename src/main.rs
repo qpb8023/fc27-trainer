@@ -14,7 +14,7 @@ use gpui::{
 };
 use std::collections::BTreeSet;
 use std::time::Duration;
-use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile};
+use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile, FREE_AGENTS_TEAM_ID};
 use trainer::{beep, CameraStadiumInfo, HotkeyPoller, Trainer};
 
 // ---------------- 配色 ----------------
@@ -45,6 +45,7 @@ enum ActiveInput {
     PlayerId,
     JumpMin,
     PlayerSearch,
+    TeamSearch,
 }
 
 struct TrainerApp {
@@ -67,7 +68,11 @@ struct TrainerApp {
     catalog: Option<PlayerCatalog>,
     search_query: String,
     only_career_team: bool,
+    only_free_agents: bool,
     search_results: Vec<usize>,
+    transfer_selected: BTreeSet<u32>,
+    team_search_query: String,
+    target_team_id: Option<i32>,
     selected_player_label: SharedString,
     // 持久修改与原厂快照 (fc27_player_edits.toml)
     saved_edits: SavedEditsFile,
@@ -100,7 +105,11 @@ impl TrainerApp {
         let saved_edits = SavedEditsFile::load_from_disk();
         let pending_auto_reapply = saved_edits.auto_reapply && !saved_edits.players.is_empty();
         let mut init_log: Vec<SharedString> = vec![
-            "FC27 独立修改器 v0.3.21 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
+            format!(
+                "FC27 独立修改器 v{} 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机",
+                env!("CARGO_PKG_VERSION")
+            )
+            .into(),
         ];
         if !saved_edits.players.is_empty() {
             init_log.push(
@@ -170,7 +179,11 @@ impl TrainerApp {
             catalog: None,
             search_query: String::new(),
             only_career_team: false,
+            only_free_agents: false,
             search_results: Vec::new(),
+            transfer_selected: BTreeSet::new(),
+            team_search_query: String::new(),
+            target_team_id: None,
             selected_player_label: "可在「内存球员库」中搜索并点选球员".into(),
             saved_edits,
             pending_auto_reapply,
@@ -266,13 +279,20 @@ impl TrainerApp {
             return;
         }
         let key = ev.keystroke.key.as_str();
-        let is_search = self.active_input == ActiveInput::PlayerSearch;
+        let is_player_search = self.active_input == ActiveInput::PlayerSearch;
+        let is_team_search = self.active_input == ActiveInput::TeamSearch;
+        let is_text = is_player_search || is_team_search;
 
         if ev.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
             if let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                if is_search {
-                    self.search_query = txt.chars().filter(|c| !c.is_control()).take(40).collect();
-                    self.run_catalog_search();
+                if is_text {
+                    let clean: String = txt.chars().filter(|c| !c.is_control()).take(40).collect();
+                    if is_player_search {
+                        self.search_query = clean;
+                        self.run_catalog_search();
+                    } else {
+                        self.team_search_query = clean;
+                    }
                     cx.notify();
                 } else {
                     let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -286,9 +306,11 @@ impl TrainerApp {
         }
         match key {
             "backspace" => {
-                if is_search {
+                if is_player_search {
                     self.search_query.pop();
                     self.run_catalog_search();
+                } else if is_team_search {
+                    self.team_search_query.pop();
                 } else {
                     let b = self.active_buf_mut();
                     b.pop();
@@ -302,29 +324,34 @@ impl TrainerApp {
                 self.active_input = ActiveInput::None;
                 cx.notify();
             }
-            "space" if is_search => {
-                if self.search_query.len() < 40 {
-                    self.search_query.push(' ');
-                    self.run_catalog_search();
+            "space" if is_text => {
+                let buf = self.active_buf_mut();
+                if buf.len() < 40 {
+                    buf.push(' ');
+                    if is_player_search {
+                        self.run_catalog_search();
+                    }
                     cx.notify();
                 }
             }
             _ => {
                 if let Some(ch) = ev.keystroke.key_char.as_deref().or(Some(key)) {
-                    if is_search {
-                        if ch.chars().count() == 1
-                            && !ch.chars().any(|c| c.is_control())
-                            && self.search_query.len() < 40
-                        {
-                            self.search_query.push_str(ch);
-                            self.run_catalog_search();
-                            cx.notify();
+                    if is_text {
+                        if ch.chars().count() == 1 && !ch.chars().any(|c| c.is_control()) {
+                            let buf = self.active_buf_mut();
+                            if buf.len() < 40 {
+                                buf.push_str(ch);
+                                if is_player_search {
+                                    self.run_catalog_search();
+                                }
+                                cx.notify();
+                            }
                         }
                     } else if ch.len() == 1 && ch.chars().all(|c| c.is_ascii_digit()) {
                         let max_len = match self.active_input {
                             ActiveInput::JumpMin => 3,
                             ActiveInput::PlayerId => 9,
-                            ActiveInput::None | ActiveInput::PlayerSearch => 0,
+                            ActiveInput::None | ActiveInput::PlayerSearch | ActiveInput::TeamSearch => 0,
                         };
                         let b = self.active_buf_mut();
                         if b == "0" {
@@ -345,6 +372,7 @@ impl TrainerApp {
             ActiveInput::PlayerId => &mut self.player_id_str,
             ActiveInput::JumpMin => &mut self.jump_min_str,
             ActiveInput::PlayerSearch => &mut self.search_query,
+            ActiveInput::TeamSearch => &mut self.team_search_query,
             ActiveInput::None => &mut self.player_id_str,
         }
     }
@@ -361,6 +389,14 @@ impl TrainerApp {
             Ok(cat) => {
                 let cnt = cat.players.len();
                 let tbls = cat.total_tables;
+                if self.target_team_id.is_none() {
+                    self.target_team_id = Some(
+                        cat.career_team
+                            .as_ref()
+                            .map(|(tid, _)| *tid)
+                            .unwrap_or(FREE_AGENTS_TEAM_ID),
+                    );
+                }
                 self.catalog = Some(cat);
                 self.run_catalog_search();
                 self.push_log(format!("已从游戏内存加载 {cnt} 名球员 (共 {tbls} 张 TDB 表)"));
@@ -607,6 +643,66 @@ impl TrainerApp {
         }
     }
 
+    fn execute_batch_transfer(&mut self) {
+        if self.transfer_selected.is_empty() {
+            self.push_log("❌ 请先在下方球员列表中勾选至少一名球员");
+            return;
+        }
+        let Some(target_tid) = self.target_team_id else {
+            self.push_log("❌ 请先选择目标球队");
+            return;
+        };
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        let pids: Vec<u32> = self.transfer_selected.iter().copied().collect();
+        let cur_pid = self.player_id();
+        let res = match self.catalog.as_mut() {
+            Some(cat) => self.trainer.batch_transfer_tdb_players(cat, &pids, target_tid),
+            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+        };
+        match res {
+            Ok(msg) => {
+                self.transfer_selected.clear();
+                self.run_catalog_search();
+                if let Some(idx) = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.players.iter().position(|p| p.player_id == cur_pid))
+                {
+                    self.refresh_editor_fields_from_idx(idx);
+                }
+                self.push_log(msg);
+            }
+            Err(e) => self.push_log(format!("❌ 批量转会失败: {e}")),
+        }
+    }
+
+    fn undo_batch_transfer(&mut self) {
+        if !self.ensure_catalog_loaded() {
+            return;
+        }
+        let cur_pid = self.player_id();
+        let res = match self.catalog.as_mut() {
+            Some(cat) => self.trainer.undo_last_tdb_transfer(cat),
+            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+        };
+        match res {
+            Ok(msg) => {
+                self.run_catalog_search();
+                if let Some(idx) = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.players.iter().position(|p| p.player_id == cur_pid))
+                {
+                    self.refresh_editor_fields_from_idx(idx);
+                }
+                self.push_log(msg);
+            }
+            Err(e) => self.push_log(format!("❌ 撤销批量转会失败: {e}")),
+        }
+    }
+
     fn run_catalog_search(&mut self) {
         let Some(ref cat) = self.catalog else {
             self.search_results.clear();
@@ -623,16 +719,19 @@ impl TrainerApp {
             .map(|s| s.to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let mut out = Vec::with_capacity(40);
+        let mut out = Vec::with_capacity(80);
         for (i, pl) in cat.players.iter().enumerate() {
             if let Some(tid) = career_tid {
                 if pl.team_id != tid {
                     continue;
                 }
             }
+            if self.only_free_agents && pl.team_id != FREE_AGENTS_TEAM_ID && pl.team_id != 0 {
+                continue;
+            }
             if terms.is_empty() || terms.iter().all(|t| pl.search_key.contains(t)) {
                 out.push(i);
-                if out.len() >= 40 {
+                if out.len() >= 80 {
                     break;
                 }
             }
@@ -1406,7 +1505,7 @@ impl TrainerApp {
                     if self.search_query.is_empty() { "(点击输入)" } else { &self.search_query },
                     self.active_input == ActiveInput::PlayerSearch,
                 )
-                .min_w(px(280.))
+                .min_w(px(260.))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.active_input = ActiveInput::PlayerSearch;
                     window.focus(&this.focus, cx);
@@ -1417,6 +1516,21 @@ impl TrainerApp {
                 button("flt_cm", "⭐ 只看我方生涯球队", self.only_career_team).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
                         this.only_career_team = !this.only_career_team;
+                        if this.only_career_team {
+                            this.only_free_agents = false;
+                        }
+                        this.run_catalog_search();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("flt_fa", "🆓 只看自由球员", self.only_free_agents).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.only_free_agents = !this.only_free_agents;
+                        if this.only_free_agents {
+                            this.only_career_team = false;
+                        }
                         this.run_catalog_search();
                         cx.notify();
                     },
@@ -1425,15 +1539,175 @@ impl TrainerApp {
             .child(button("clr_srch", "清空", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.search_query.clear();
                 this.only_career_team = false;
+                this.only_free_agents = false;
                 this.run_catalog_search();
                 cx.notify();
             })));
+
+        // 批量转会控制栏
+        let selected_cnt = self.transfer_selected.len();
+        let target_label = match (self.target_team_id, self.catalog.as_ref()) {
+            (Some(tid), Some(cat)) => format!("{} (ID:{tid})", cat.team_display_name(tid)),
+            (Some(FREE_AGENTS_TEAM_ID), None) => format!("自由球员 (ID:{FREE_AGENTS_TEAM_ID})"),
+            (Some(tid), None) => format!("Team #{tid}"),
+            (None, _) => "未选择目标球队".into(),
+        };
+        let career_tid = self.catalog.as_ref().and_then(|c| c.career_team.as_ref().map(|(id, _)| *id));
+        let career_name = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.career_team.as_ref().map(|(_, n)| n.clone()));
+        let undo_info = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.last_transfer_summary().map(|(n, name)| (n, name.to_string())));
+
+        let mut xfer_action_row = row()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(GOLD))
+                    .child(format!("🚚 批量球员转会 (已选 {selected_cnt} 人)")),
+            )
+            .child(button("xfer_sel_all", "☑ 全选当前结果", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    if let Some(ref cat) = this.catalog {
+                        for &idx in &this.search_results {
+                            if let Some(pl) = cat.players.get(idx) {
+                                this.transfer_selected.insert(pl.player_id);
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(button("xfer_clr_sel", "☐ 清空勾选", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.transfer_selected.clear();
+                    cx.notify();
+                },
+            )))
+            .child(
+                button(
+                    "xfer_exec",
+                    format!("🚀 批量转会已选 {selected_cnt} 人 → {target_label}"),
+                    selected_cnt > 0 && self.target_team_id.is_some(),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.execute_batch_transfer();
+                    cx.notify();
+                })),
+            );
+        if let Some((undo_n, undo_club)) = undo_info {
+            xfer_action_row = xfer_action_row.child(
+                button(
+                    "xfer_undo",
+                    format!("↩ 撤销上次转会 ({undo_n}人←{undo_club})"),
+                    false,
+                )
+                .bg(rgb(DANGER))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.undo_batch_transfer();
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut xfer_target_row = row().child(div().text_sm().text_color(rgb(DIM)).child("目标球队："));
+        if let (Some(ctid), Some(cname)) = (career_tid, career_name) {
+            xfer_target_row = xfer_target_row.child(
+                button(
+                    "xfer_tgt_cm",
+                    format!("⭐ 我方生涯球队 ({cname})"),
+                    self.target_team_id == Some(ctid),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.target_team_id = Some(ctid);
+                    cx.notify();
+                })),
+            );
+        }
+        xfer_target_row = xfer_target_row
+            .child(
+                button(
+                    "xfer_tgt_fa",
+                    "🆓 自由球员 (解约)",
+                    self.target_team_id == Some(FREE_AGENTS_TEAM_ID),
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.target_team_id = Some(FREE_AGENTS_TEAM_ID);
+                    cx.notify();
+                })),
+            )
+            .child(
+                input_box(
+                    "inp_team_search",
+                    "搜任意俱乐部/ID",
+                    if self.team_search_query.is_empty() {
+                        "(输入队名或ID)"
+                    } else {
+                        &self.team_search_query
+                    },
+                    self.active_input == ActiveInput::TeamSearch,
+                )
+                .min_w(px(230.))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.active_input = ActiveInput::TeamSearch;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })),
+            );
+
+        let mut xfer_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x2f374a))
+            .child(xfer_action_row)
+            .child(xfer_target_row);
+
+        if let Some(ref cat) = self.catalog {
+            if !self.team_search_query.trim().is_empty() {
+                let matches = cat.search_transfer_teams(&self.team_search_query, 10);
+                let mut chips = row().child(div().text_xs().text_color(rgb(DIM)).child("点选目标俱乐部："));
+                if matches.is_empty() {
+                    chips = chips.child(div().text_xs().text_color(rgb(DIM)).child("无匹配俱乐部"));
+                } else {
+                    for t in matches {
+                        let tid = t.team_id;
+                        let active = self.target_team_id == Some(tid);
+                        chips = chips.child(
+                            button(
+                                ElementId::NamedInteger("xtgt".into(), tid as u64),
+                                format!("{} ({tid})", t.name),
+                                active,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.target_team_id = Some(tid);
+                                cx.notify();
+                            })),
+                        );
+                    }
+                }
+                xfer_card = xfer_card.child(chips);
+            } else {
+                xfer_card = xfer_card.child(div().text_xs().text_color(rgb(DIM)).child(
+                    "说明：支持跨搜索累加勾选多名球员（例如先点「只看自由球员」勾选传奇，再一键批量转入我方生涯球队）；自动避开国家队链接、分配不重复球衣号、同步排兵布阵表与清理租借、并防止合同立即到期。",
+                ));
+            }
+        }
 
         let mut list = div().flex().flex_col().gap_1();
         if let Some(ref cat) = self.catalog {
             for &idx in &self.search_results {
                 let pl = &cat.players[idx];
                 let pid = pl.player_id;
+                let is_sel = self.transfer_selected.contains(&pid);
                 let pos_str: String = pl
                     .positions
                     .iter()
@@ -1475,7 +1749,27 @@ impl TrainerApp {
                     .py_1()
                     .rounded_md()
                     .bg(rgb(CARD))
-                    .child(div().text_sm().text_color(rgb(TEXT)).child(summary))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                button(
+                                    ElementId::NamedInteger("chkpl".into(), pid as u64),
+                                    if is_sel { "☑" } else { "☐" },
+                                    is_sel,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if !this.transfer_selected.remove(&pid) {
+                                        this.transfer_selected.insert(pid);
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(div().text_sm().text_color(rgb(TEXT)).child(summary)),
+                    )
                     .child(
                         row()
                             .child(
@@ -1519,9 +1813,10 @@ impl TrainerApp {
             }
         }
 
-        panel("🔍 内置全内存 TDB 球员数据库浏览器 (零依赖直读/直改 FC27 内存)")
+        panel("🔍 内置全内存 TDB 球员数据库浏览器 & 批量转会 (零依赖直读/直改 FC27 内存)")
             .child(div().text_sm().text_color(rgb(DIM)).child(stats))
             .child(top_row)
+            .child(xfer_card)
             .child(list)
     }
 
@@ -2353,10 +2648,18 @@ fn run_diag(cfg: Config) {
     let t2 = std::time::Instant::now();
     match tdb::PlayerCatalog::load(&p, &cfg) {
         Ok(cat) => {
+            let clubs_cnt = cat.teams.iter().filter(|t| !t.is_national && !t.is_special).count();
+            let fa_cnt = cat
+                .players
+                .iter()
+                .filter(|pl| pl.team_id == FREE_AGENTS_TEAM_ID)
+                .count();
             println!(
-                "[内存 TDB] 成功！共 {} 张表, 加载 {} 名球员, 青训 {} 人 (用时 {:?})",
+                "[内存 TDB] 成功！共 {} 张表, 加载 {} 名球员, 可选俱乐部 {} 支, 自由球员 {} 人, 青训 {} 人 (用时 {:?})",
                 cat.total_tables,
                 cat.players.len(),
+                clubs_cnt,
+                fa_cnt,
                 cat.youth_player_ids.len(),
                 t2.elapsed()
             );
@@ -2365,8 +2668,8 @@ fn run_diag(cfg: Config) {
             }
             for pl in cat.players.iter().take(5) {
                 println!(
-                    "  OVR={:2} POT={:2} Form={}/5 | {:24} | {:16} | ID={}",
-                    pl.overall, pl.potential, pl.form, pl.name, pl.team_name, pl.player_id
+                    "  OVR={:2} POT={:2} Form={}/5 | {:24} | {:16} (tid={}) | ID={}",
+                    pl.overall, pl.potential, pl.form, pl.name, pl.team_name, pl.team_id, pl.player_id
                 );
             }
         }

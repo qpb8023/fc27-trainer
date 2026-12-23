@@ -2111,6 +2111,21 @@ impl Trainer {
         let p = self.proc()?;
         catalog.apply_career_batch(&p, &self.cfg, batch, playstyles, playstyles_plus)
     }
+
+    pub fn batch_transfer_tdb_players(
+        &self,
+        catalog: &mut PlayerCatalog,
+        player_ids: &[u32],
+        target_team_id: i32,
+    ) -> Result<String> {
+        let p = self.proc()?;
+        catalog.batch_transfer_players(&p, player_ids, target_team_id)
+    }
+
+    pub fn undo_last_tdb_transfer(&self, catalog: &mut PlayerCatalog) -> Result<String> {
+        let p = self.proc()?;
+        catalog.undo_last_transfer_batch(&p)
+    }
 }
 
 impl Drop for Trainer {
