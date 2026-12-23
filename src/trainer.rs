@@ -13,7 +13,8 @@
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
 use crate::tdb::{
-    set_live_career_max_squad_size, CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot,
+    set_live_career_max_squad_size, set_live_coach_slots, upgrade_live_coach_market_5star,
+    CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot,
 };
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
@@ -104,6 +105,12 @@ pub struct Trainer {
     transfer_unlock: Option<TransferUnlockState>,
     // 生涯模式扩充球队人数上限 (52 -> 200) + GetTeamPlayerAt 越界保护 Hook
     squad_cap_state: Option<TransferUnlockState>,
+    // 生涯模式雇佣教练不限数量 Hook + 原始槽位备份
+    coach_slots_state: Option<(TransferUnlockState, Option<(i32, i32)>)>,
+    // 生涯模式教练市场全员 5★ 生成 Hook
+    coach_5star_state: Option<TransferUnlockState>,
+    // 生涯模式转会名单 / 全球员瞬间探查完毕 Hook
+    instant_scout_state: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     unlimited_subs_flag: Arc<AtomicBool>,
@@ -128,6 +135,9 @@ pub struct Trainer {
     pub bench_9_enabled: bool,
     pub unlock_transfers_enabled: bool,
     pub squad_cap_expanded: bool,
+    pub unlimited_coach_slots: bool,
+    pub coach_market_5star: bool,
+    pub instant_scout_enabled: bool,
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -152,6 +162,9 @@ impl Trainer {
             bus_hook: None,
             transfer_unlock: None,
             squad_cap_state: None,
+            coach_slots_state: None,
+            coach_5star_state: None,
+            instant_scout_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
@@ -168,6 +181,9 @@ impl Trainer {
             bench_9_enabled: false,
             unlock_transfers_enabled: false,
             squad_cap_expanded: false,
+            unlimited_coach_slots: false,
+            coach_market_5star: false,
+            instant_scout_enabled: false,
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -259,6 +275,55 @@ impl Trainer {
                 self.squad_cap_expanded = true;
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的教练不限数量 / 5星教练市场 / 瞬间探查 Hook
+        let ccalc_addr = p.module_base + COACH_CALC_FALLBACK_RVA;
+        let ccalc_cave = p.module_base + COACH_SLOTS_CAVE_RVA;
+        let mut cur5 = [0u8; 5];
+        if p.read_bytes(ccalc_addr, &mut cur5).is_ok() && cur5[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur5[1..5].try_into().unwrap());
+            if (ccalc_addr as i64 + 5 + rel as i64) as usize == ccalc_cave {
+                self.coach_slots_state = Some((
+                    TransferUnlockState {
+                        cave_addr: ccalc_cave,
+                        patches: vec![
+                            (p.module_base + COACH_HIRE_CHK_FALLBACK_RVA, COACH_HIRE_CHK_ORIG.to_vec()),
+                            (ccalc_addr, COACH_CALC_ORIG.to_vec()),
+                            (p.module_base + COACH_MAX_LOAD_FALLBACK_RVA, COACH_MAX_LOAD_ORIG.to_vec()),
+                        ],
+                    },
+                    None,
+                ));
+                self.unlimited_coach_slots = true;
+            }
+        }
+        let cgen_addr = p.module_base + COACH_GEN_FALLBACK_RVA;
+        let cgen_cave = p.module_base + COACH_5STAR_CAVE_RVA;
+        if p.read_bytes(cgen_addr, &mut cur5).is_ok() && cur5[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur5[1..5].try_into().unwrap());
+            if (cgen_addr as i64 + 5 + rel as i64) as usize == cgen_cave {
+                self.coach_5star_state = Some(TransferUnlockState {
+                    cave_addr: cgen_cave,
+                    patches: vec![(cgen_addr, COACH_GEN_ORIG.to_vec())],
+                });
+                self.coach_market_5star = true;
+            }
+        }
+        let sck_addr = p.module_base + SCOUT_KNOW_FALLBACK_RVA;
+        let sck_cave = p.module_base + INSTANT_SCOUT_CAVE_RVA;
+        if p.read_bytes(sck_addr, &mut cur5).is_ok() && cur5[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur5[1..5].try_into().unwrap());
+            if (sck_addr as i64 + 5 + rel as i64) as usize == sck_cave {
+                self.instant_scout_state = Some(TransferUnlockState {
+                    cave_addr: sck_cave,
+                    patches: vec![
+                        (sck_addr, SCOUT_KNOW_ORIG.to_vec()),
+                        (p.module_base + SCOUT_CACHE_FALLBACK_RVA, SCOUT_CACHE_ORIG.to_vec()),
+                        (p.module_base + SCOUT_GETK_FALLBACK_RVA, SCOUT_GETK_ORIG.to_vec()),
+                    ],
+                });
+                self.instant_scout_enabled = true;
+            }
+        }
         let msg = format!(
             "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
@@ -288,6 +353,9 @@ impl Trainer {
         let _ = self.set_bench_9(false);
         let _ = self.set_unlock_transfers(false);
         let _ = self.set_expand_squad_cap(false);
+        let _ = self.set_unlimited_coach_slots(false);
+        let _ = self.set_coach_market_5star(false);
+        let _ = self.set_instant_scout(false);
         let _ = self.set_camera_lookat(None);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
@@ -1472,6 +1540,295 @@ impl Trainer {
         ))
     }
 
+    // ============================================================
+    // 16e. 生涯模式雇佣教练不限数量 (教练槽位扩至 99 + 绕过 HireCoach 上限拦截)
+    // ============================================================
+    pub fn set_unlimited_coach_slots(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some((st, old_live)) = self.coach_slots_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(st.cave_addr, &[0u8; 0x40]);
+                if let Some((om, oc)) = old_live {
+                    let _ = set_live_coach_slots(&p, om, oc);
+                }
+            }
+            self.unlimited_coach_slots = false;
+            return Ok("已关闭雇佣教练不限数量，恢复默认教练槽位上限".into());
+        }
+
+        const MAX_SLOTS: i32 = 99;
+        if self.coach_slots_state.is_some() {
+            let _ = set_live_coach_slots(&p, MAX_SLOTS, MAX_SLOTS);
+            self.unlimited_coach_slots = true;
+            return Ok("雇佣教练不限数量 (99 槽位) 已处于开启状态".into());
+        }
+
+        let cave_base = p.module_base + COACH_SLOTS_CAVE_RVA;
+        let hire_addr = p
+            .aob_scan(COACH_HIRE_CHK_SIG)
+            .map(|h| h + 6)
+            .unwrap_or(p.module_base + COACH_HIRE_CHK_FALLBACK_RVA);
+        let calc_addr = p
+            .aob_scan(COACH_CALC_SIG)
+            .map(|h| h + 14)
+            .unwrap_or(p.module_base + COACH_CALC_FALLBACK_RVA);
+        let load_addr = p
+            .aob_scan(COACH_MAX_LOAD_SIG)
+            .map(|h| h + 28)
+            .unwrap_or(p.module_base + COACH_MAX_LOAD_FALLBACK_RVA);
+
+        let check_orig = |addr: usize, expected: &[u8], name: &str| -> Result<()> {
+            let mut cur = vec![0u8; expected.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur != expected {
+                bail!("教练槽位 Hook 点 {name} ({addr:#X}) 字节不匹配: {cur:02X?}");
+            }
+            Ok(())
+        };
+        check_orig(hire_addr, &COACH_HIRE_CHK_ORIG, "HireCoach.SlotCheck")?;
+        check_orig(calc_addr, &COACH_CALC_ORIG, "CalculateCoachSlots")?;
+        check_orig(load_addr, &COACH_MAX_LOAD_ORIG, "COACHES/MAX_COACH_SLOTS")?;
+
+        let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - from_end as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("教练槽位洞穴偏移超出 rel32 范围"))?
+                .to_le_bytes())
+        };
+
+        let mut cave = [0x90u8; 0x40];
+        // Cave+0x00: CalculateCoachSlots epilogue -> mov eax, 99; mov rbx, [rsp+0x30]; jmp +5
+        {
+            let base = cave_base;
+            let mut c = Vec::with_capacity(16);
+            c.push(0xB8);
+            c.extend_from_slice(&MAX_SLOTS.to_le_bytes());
+            c.extend_from_slice(&COACH_CALC_ORIG);
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, calc_addr + 5)?);
+            cave[0x00..c.len()].copy_from_slice(&c);
+        }
+        // Cave+0x20: COACHES/MAX_COACH_SLOTS loader -> mov dword ptr [rbp+0x1d8], 99; jmp +6
+        {
+            let base = cave_base + 0x20;
+            let mut c = Vec::with_capacity(16);
+            c.extend_from_slice(&[0xC7, 0x85, 0xD8, 0x01, 0x00, 0x00]);
+            c.extend_from_slice(&MAX_SLOTS.to_le_bytes());
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, load_addr + 6)?);
+            cave[0x20..0x20 + c.len()].copy_from_slice(&c);
+        }
+
+        p.make_rwx(cave_base, 0x80)?;
+        p.write_bytes(cave_base, &cave)?;
+
+        let make_jmp = |addr: usize, target: usize, len: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0x90u8; len];
+            buf[0] = 0xE9;
+            buf[1..5].copy_from_slice(&rel32(addr + 5, target)?);
+            Ok(buf)
+        };
+
+        let plan = vec![
+            (hire_addr, COACH_HIRE_CHK_ORIG.to_vec(), vec![0x90u8; 6]),
+            (calc_addr, COACH_CALC_ORIG.to_vec(), make_jmp(calc_addr, cave_base, 5)?),
+            (load_addr, COACH_MAX_LOAD_ORIG.to_vec(), make_jmp(load_addr, cave_base + 0x20, 6)?),
+        ];
+        let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+        for (addr, orig, patch) in plan {
+            if let Err(e) = p.patch_code(addr, &patch) {
+                for (ra, ro) in applied.into_iter().rev() {
+                    let _ = p.patch_code(ra, &ro);
+                }
+                return Err(e);
+            }
+            applied.push((addr, orig));
+        }
+
+        let old_live = set_live_coach_slots(&p, MAX_SLOTS, MAX_SLOTS);
+        self.coach_slots_state = Some((TransferUnlockState { cave_addr: cave_base, patches: applied }, old_live));
+        self.unlimited_coach_slots = true;
+        let note = match old_live {
+            Some((om, oc)) => format!("当前存档教练槽位已即时扩充 ({oc}/{om} → {MAX_SLOTS})"),
+            None => format!("已预开启，载入生涯存档后自动解锁 {MAX_SLOTS} 教练槽位"),
+        };
+        Ok(format!("雇佣教练不限数量已开启！{note}，重进教练管理页即可无限雇佣"))
+    }
+
+    // ============================================================
+    // 16f. 生涯模式教练市场全员 5★ 能力 (即时升级现存市场 + Hook 新生成教练)
+    // ============================================================
+    pub fn set_coach_market_5star(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.coach_5star_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(st.cave_addr, &[0u8; 0x40]);
+            }
+            self.coach_market_5star = false;
+            return Ok("已关闭教练市场全员 5★（后续新刷出的教练将恢复原版随机星级）".into());
+        }
+
+        if self.coach_5star_state.is_some() {
+            let n = upgrade_live_coach_market_5star(&p).unwrap_or(0);
+            self.coach_market_5star = true;
+            return Ok(format!("教练市场全员 5★ 已生效（已重新将当前市场 {n} 名教练设为 4 部门全 5★ + 战术专家）"));
+        }
+
+        let cave_base = p.module_base + COACH_5STAR_CAVE_RVA;
+        let gen_addr = p
+            .aob_scan(COACH_GEN_SIG)
+            .unwrap_or(p.module_base + COACH_GEN_FALLBACK_RVA);
+
+        let mut cur = [0u8; 7];
+        p.read_bytes(gen_addr, &mut cur)?;
+        if cur != COACH_GEN_ORIG {
+            bail!("教练生成 Hook 点 GenerateMarketCoach ({gen_addr:#X}) 字节不匹配: {cur:02X?}");
+        }
+
+        let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - from_end as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("5星教练洞穴偏移超出 rel32 范围"))?
+                .to_le_bytes())
+        };
+
+        // Cave @ 0x8C3_6A40: 4部门全 5★ + 战术理解度专家(3) + 经验99 + 原始指令
+        let mut c = Vec::with_capacity(0x40);
+        c.extend_from_slice(&[0xC7, 0x46, 0x70, 0x05, 0x00, 0x00, 0x00]); // mov dword ptr [rsi+0x70], 5
+        c.extend_from_slice(&[0xC7, 0x46, 0x74, 0x05, 0x00, 0x00, 0x00]); // mov dword ptr [rsi+0x74], 5
+        c.extend_from_slice(&[0xC7, 0x46, 0x78, 0x05, 0x00, 0x00, 0x00]); // mov dword ptr [rsi+0x78], 5
+        c.extend_from_slice(&[0xC7, 0x46, 0x7C, 0x05, 0x00, 0x00, 0x00]); // mov dword ptr [rsi+0x7C], 5
+        c.extend_from_slice(&[0x48, 0x8B, 0x46, 0x50]); // mov rax, [rsi+0x50]
+        c.extend_from_slice(&[0x48, 0x3B, 0x46, 0x58]); // cmp rax, [rsi+0x58]
+        c.extend_from_slice(&[0x74, 0x08]); // je .done
+        c.extend_from_slice(&[0xC6, 0x40, 0x01, 0x03]); // mov byte ptr [rax+1], 3 (Expert)
+        c.extend_from_slice(&[0xC6, 0x40, 0x03, 0x63]); // mov byte ptr [rax+3], 99 (XP)
+        // .done:
+        c.extend_from_slice(&COACH_GEN_ORIG); // mov rcx, [rbp+0xA0]
+        c.push(0xE9);
+        c.extend_from_slice(&rel32(cave_base + c.len() + 4, gen_addr + 7)?);
+
+        p.make_rwx(cave_base, 0x60)?;
+        p.write_bytes(cave_base, &c)?;
+
+        let mut jmp = [0x90u8; 7];
+        jmp[0] = 0xE9;
+        jmp[1..5].copy_from_slice(&rel32(gen_addr + 5, cave_base)?);
+        p.patch_code(gen_addr, &jmp)?;
+
+        let upgraded = upgrade_live_coach_market_5star(&p);
+        self.coach_5star_state = Some(TransferUnlockState {
+            cave_addr: cave_base,
+            patches: vec![(gen_addr, COACH_GEN_ORIG.to_vec())],
+        });
+        self.coach_market_5star = true;
+        let note = match upgraded {
+            Some(n) => format!("当前教练市场 {n} 名待雇佣教练已全部升级为 4 部门 5★ + 战术专家"),
+            None => "已预开启，载入生涯后教练市场新刷出的教练自动全 5★".into(),
+        };
+        Ok(format!("教练市场全员 5★ 已开启！{note}（后续市场刷新出来的教练也自动全 5★）"))
+    }
+
+    // ============================================================
+    // 16g. 生涯模式转会名单 / 全球员瞬间探查完毕 (免等待直接谈判签约)
+    //      - ComputeKnowledgeLevel (0x7EA6DDE): 强制进度 1.0 + 全部 34 项属性理解度 = 7 (100% 完全探查)
+    //      - GetPlayerScoutReport (0x7EA973B): 跳过旧未探查缓存，已加入转会名单的球员立刻显示全部精确属性/总评/身价/周薪
+    //      - GetPlayerKnowledge (0x7EAD5ED): 直接返回 7 (完全探查)，免去「进一步探查」等待，可直接谈判签约
+    // ============================================================
+    pub fn set_instant_scout(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.instant_scout_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(st.cave_addr, &[0u8; 0x30]);
+            }
+            self.instant_scout_enabled = false;
+            return Ok("已关闭全员瞬间探查，恢复默认球探探查机制".into());
+        }
+
+        if self.instant_scout_state.is_some() {
+            self.instant_scout_enabled = true;
+            return Ok("转会名单/全球员瞬间探查已处于开启状态".into());
+        }
+
+        let cave_base = p.module_base + INSTANT_SCOUT_CAVE_RVA;
+        let know_addr = p
+            .aob_scan(SCOUT_KNOW_SIG)
+            .map(|h| h + 11)
+            .unwrap_or(p.module_base + SCOUT_KNOW_FALLBACK_RVA);
+        let cache_addr = p
+            .aob_scan(SCOUT_CACHE_SIG)
+            .map(|h| h + 11)
+            .unwrap_or(p.module_base + SCOUT_CACHE_FALLBACK_RVA);
+        let getk_addr = p
+            .aob_scan(SCOUT_GETK_SIG)
+            .map(|h| h + 7)
+            .unwrap_or(p.module_base + SCOUT_GETK_FALLBACK_RVA);
+
+        let check_orig = |addr: usize, expected: &[u8], name: &str| -> Result<()> {
+            let mut cur = vec![0u8; expected.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur != expected {
+                bail!("瞬间探查 Hook 点 {name} ({addr:#X}) 字节不匹配: {cur:02X?}");
+            }
+            Ok(())
+        };
+        check_orig(know_addr, &SCOUT_KNOW_ORIG, "ComputeKnowledgeLevel")?;
+        check_orig(cache_addr, &SCOUT_CACHE_ORIG, "GetPlayerScoutReport.Cache")?;
+        check_orig(getk_addr, &SCOUT_GETK_ORIG, "GetPlayerKnowledge")?;
+
+        let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - from_end as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("瞬间探查洞穴偏移超出 rel32 范围"))?
+                .to_le_bytes())
+        };
+
+        // Cave @ 0x8C3_6A90: [rbx+0x28]=1.0f, [rbx+0x2c]=1.0f, jmp 0x7EA6E86 (know_addr + 0xA8)
+        let mut c = Vec::with_capacity(20);
+        c.extend_from_slice(&[0xC5, 0xFA, 0x11, 0x5B, 0x28]); // vmovss [rbx+0x28], xmm3
+        c.extend_from_slice(&[0xC5, 0xFA, 0x11, 0x5B, 0x2C]); // vmovss [rbx+0x2c], xmm3
+        c.push(0xE9);
+        c.extend_from_slice(&rel32(cave_base + c.len() + 4, know_addr + 0xA8)?);
+
+        p.make_rwx(cave_base, 0x40)?;
+        p.write_bytes(cave_base, &c)?;
+
+        let mut jmp_know = [0xE9u8; 5];
+        jmp_know[1..5].copy_from_slice(&rel32(know_addr + 5, cave_base)?);
+
+        let plan = vec![
+            (know_addr, SCOUT_KNOW_ORIG.to_vec(), jmp_know.to_vec()),
+            (cache_addr, SCOUT_CACHE_ORIG.to_vec(), vec![0xEB, 0x2F]),
+            (getk_addr, SCOUT_GETK_ORIG.to_vec(), vec![0xE9, 0x23, 0x01, 0x00, 0x00, 0x90]),
+        ];
+        let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+        for (addr, orig, patch) in plan {
+            if let Err(e) = p.patch_code(addr, &patch) {
+                for (ra, ro) in applied.into_iter().rev() {
+                    let _ = p.patch_code(ra, &ro);
+                }
+                return Err(e);
+            }
+            applied.push((addr, orig));
+        }
+
+        self.instant_scout_state = Some(TransferUnlockState { cave_addr: cave_base, patches: applied });
+        self.instant_scout_enabled = true;
+        Ok("全球员/转会名单瞬间探查完毕已开启！所有已添加或新添加到转会候选名单的球员立刻显示 100% 精确总评、34 项能力、身价与周薪，无需等待球探报告即可直接谈判签约".into())
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
@@ -1792,6 +2149,43 @@ const TEAM_PLAYER_AT_SIG: &str =
     "E8 87 24 00 00 84 C0 74 1D 44 8D 4B FF 44 8B C6 49 8B D6 E8 28 07 00 00";
 const TEAM_PLAYER_AT_FALLBACK_RVA: usize = 0x7B6_5929;
 const TEAM_PLAYER_AT_ORIG: [u8; 8] = [0x84, 0xC0, 0x74, 0x1D, 0x44, 0x8D, 0x4B, 0xFF];
+
+// 生涯模式雇佣教练不限数量 (FC27.exe+0x8C36A00..0x8C36A40)
+const COACH_SLOTS_CAVE_RVA: usize = 0x8C3_6A00;
+const COACH_HIRE_CHK_SIG: &str = "3B 85 60 06 00 00 0F 8D FF 02 00 00 48 8D 85 18 04 00 00";
+const COACH_HIRE_CHK_FALLBACK_RVA: usize = 0x7C2_BCAF;
+const COACH_HIRE_CHK_ORIG: [u8; 6] = [0x0F, 0x8D, 0xFF, 0x02, 0x00, 0x00];
+
+const COACH_CALC_SIG: &str = "7F 03 03 47 5C 48 83 C2 08 49 3B D0 75 EF 48 8B 5C 24 30 48 83 C4 20 5F C3";
+const COACH_CALC_FALLBACK_RVA: usize = 0x7C2_345E;
+const COACH_CALC_ORIG: [u8; 5] = [0x48, 0x8B, 0x5C, 0x24, 0x30];
+
+const COACH_MAX_LOAD_SIG: &str =
+    "48 8D 15 E0 37 51 03 89 85 D4 01 00 00 48 8B CF E8 6A 3F F2 F8 48 8D 15 2B 38 51 03 89 85 D8 01 00 00";
+const COACH_MAX_LOAD_FALLBACK_RVA: usize = 0x7BD_3E65;
+const COACH_MAX_LOAD_ORIG: [u8; 6] = [0x89, 0x85, 0xD8, 0x01, 0x00, 0x00];
+
+// 生涯模式教练市场全员 5★ (FC27.exe+0x8C36A40..0x8C36A88)
+const COACH_5STAR_CAVE_RVA: usize = 0x8C3_6A40;
+const COACH_GEN_SIG: &str =
+    "48 8B 8D A0 00 00 00 48 33 CC E8 DE 22 F9 FA 48 81 C4 B0 01 00 00 41 5E 5F 5E 5B 5D C3";
+const COACH_GEN_FALLBACK_RVA: usize = 0x7C1_8EE3;
+const COACH_GEN_ORIG: [u8; 7] = [0x48, 0x8B, 0x8D, 0xA0, 0x00, 0x00, 0x00];
+
+// 生涯模式转会名单/全球员瞬间探查完毕 (FC27.exe+0x8C36A90..0x8C36AB0)
+const INSTANT_SCOUT_CAVE_RVA: usize = 0x8C3_6A90;
+const SCOUT_KNOW_SIG: &str = "C5 FA 10 1D B5 65 8C 01 49 8B D8 BE 02 00 00 00 45 8B 40 34";
+const SCOUT_KNOW_FALLBACK_RVA: usize = 0x7EA_6DDE;
+const SCOUT_KNOW_ORIG: [u8; 5] = [0xBE, 0x02, 0x00, 0x00, 0x00];
+
+const SCOUT_CACHE_SIG: &str = "44 89 7D 98 44 38 A9 A0 07 00 00 74 2F 8B 89 80 07 00 00 33 D2";
+const SCOUT_CACHE_FALLBACK_RVA: usize = 0x7EA_973B;
+const SCOUT_CACHE_ORIG: [u8; 2] = [0x74, 0x2F];
+
+const SCOUT_GETK_SIG: &str =
+    "E8 09 8A C5 FA 3B C3 0F 85 22 01 00 00 E8 4C A8 C4 F8 45 33 FF 84 C0 0F 85 12 01 00 00";
+const SCOUT_GETK_FALLBACK_RVA: usize = 0x7EA_D5ED;
+const SCOUT_GETK_ORIG: [u8; 6] = [0x0F, 0x85, 0x22, 0x01, 0x00, 0x00];
 
 // SubSys (*(mg+0xF88) + team*0x39F0) 换人限制 8 处核心计数偏移
 const SUB_COUNTER_OFFS: [usize; 8] = [

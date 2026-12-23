@@ -248,6 +248,66 @@ pub fn set_live_career_max_squad_size(p: &GameProcess, max_size: i32) -> Option<
     Some(old)
 }
 
+/// 读写当前已加载生涯存档的 `CoachManager` 教练槽位上限 (hub[0x1B] @ +0x378 -> +0x58 & +0x660)
+/// 返回写入前的 `(old_max_slots, old_current_slots)`
+pub fn set_live_coach_slots(p: &GameProcess, max_slots: i32, cur_slots: i32) -> Option<(i32, i32)> {
+    const CAREER_HUB_KEY: u32 = 0x1DE0_76A5;
+    let svc = query_service_locator(p, CAREER_HUB_KEY)?;
+    let hub: u64 = p.read(svc + 0x18).ok()?;
+    if !is_valid_ptr(hub) {
+        return None;
+    }
+    let cm = CareerLiveManagers::get_mgr(p, hub as usize, 0x1B)?;
+    let old_max = p.read::<i32>(cm + 0x58).ok()?;
+    let old_cur = p.read::<i32>(cm + 0x660).ok()?;
+    if !(1..=200).contains(&old_max) || !(1..=200).contains(&old_cur) {
+        return None;
+    }
+    p.write::<i32>(cm + 0x58, max_slots).ok()?;
+    p.write::<i32>(cm + 0x660, cur_slots).ok()?;
+    Some((old_max, old_cur))
+}
+
+/// 将当前生涯存档教练市场中全部待雇佣教练 (CoachManager+0x418..+0x420, stride 0x80) 立刻提升为全 4 部门 5★ + 战术专家
+/// 返回成功升级的教练人数
+pub fn upgrade_live_coach_market_5star(p: &GameProcess) -> Option<usize> {
+    const CAREER_HUB_KEY: u32 = 0x1DE0_76A5;
+    let svc = query_service_locator(p, CAREER_HUB_KEY)?;
+    let hub: u64 = p.read(svc + 0x18).ok()?;
+    if !is_valid_ptr(hub) {
+        return None;
+    }
+    let cm = CareerLiveManagers::get_mgr(p, hub as usize, 0x1B)?;
+    let beg = p.read::<u64>(cm + 0x418).ok()?;
+    let end = p.read::<u64>(cm + 0x420).ok()?;
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) % 0x80 != 0 || (end - beg) > 200 * 0x80 {
+        return Some(0);
+    }
+    let count = ((end - beg) / 0x80) as usize;
+    let mut upgraded = 0usize;
+    for i in 0..count {
+        let ca = beg as usize + i * 0x80;
+        let ok = p.write::<i32>(ca + 0x70, 5).is_ok()
+            && p.write::<i32>(ca + 0x74, 5).is_ok()
+            && p.write::<i32>(ca + 0x78, 5).is_ok()
+            && p.write::<i32>(ca + 0x7C, 5).is_ok();
+        if ok {
+            upgraded += 1;
+            if let (Ok(tb), Ok(te)) = (p.read::<u64>(ca + 0x50), p.read::<u64>(ca + 0x58)) {
+                if is_valid_ptr(tb) && te > tb && (te - tb) <= 64 {
+                    let entries = ((te - tb) / 4) as usize;
+                    for k in 0..entries {
+                        let ea = tb as usize + k * 4;
+                        let _ = p.write::<u8>(ea + 1, 3); // Expert
+                        let _ = p.write::<u8>(ea + 3, 99); // XP 99
+                    }
+                }
+            }
+        }
+    }
+    Some(upgraded)
+}
+
 /// 生涯模式实时 C++ 管理器句柄 (通过 ServiceLocator key=0x1DE076A5 -> hub = *(svc+0x18) 定位)
 /// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
 struct CareerLiveManagers {

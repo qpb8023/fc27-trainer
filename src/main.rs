@@ -1898,14 +1898,17 @@ impl TrainerApp {
 
         let unlock_xfer = self.trainer.unlock_transfers_enabled;
         let squad_cap = self.trainer.squad_cap_expanded;
-        let transfer_panel = panel("🤝 生涯转会 / 签约 & 球队人数上限解除 (实时内存 Hook，无需重载存档)")
+        let unlim_coach = self.trainer.unlimited_coach_slots;
+        let coach_5star = self.trainer.coach_market_5star;
+        let inst_scout = self.trainer.instant_scout_enabled;
+        let transfer_panel = panel("🤝 生涯转会 / 球探 / 教练 & 球队上限解除 (实时内存 Hook，无需重载存档)")
             .child(
                 row()
                     .child(
                         button(
                             "unlock_xfer",
                             if unlock_xfer {
-                                "🔓 去掉转会/签约限制 (任意球队签自由传奇/球星)：开启"
+                                "🔓 去掉转会/签约限制 (任意球队签传奇/球星)：开启"
                             } else {
                                 "🔓 去掉转会/签约限制 (无视不愿加盟 / 联赛过低 / 严格转会)"
                             },
@@ -1934,8 +1937,59 @@ impl TrainerApp {
                         })),
                     ),
             )
+            .child(
+                row()
+                    .child(
+                        button(
+                            "unlim_coach",
+                            if unlim_coach {
+                                "📋 雇佣教练不限数量 (99 槽位)：开启"
+                            } else {
+                                "📋 雇佣教练不限数量 (解除槽位限制)"
+                            },
+                            unlim_coach,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_unlimited_coach_slots(!unlim_coach);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "coach_5star",
+                            if coach_5star {
+                                "⭐ 教练市场全员 5★ 能力 (全满星+专家)：开启"
+                            } else {
+                                "⭐ 教练市场全员 5★ 能力 (4部门满星+专家)"
+                            },
+                            coach_5star,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_coach_market_5star(!coach_5star);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "inst_scout",
+                            if inst_scout {
+                                "🔭 转会名单/全球员瞬间探查完毕：开启"
+                            } else {
+                                "🔭 转会名单/全球员瞬间探查完毕 (直接谈判)"
+                            },
+                            inst_scout,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_instant_scout(!inst_scout);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    ),
+            )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "转会解锁：英乙等低级联赛也可直接签自由传奇与豪门球星（仅对我方生效）。人数扩充：解除 52 人签约上限且不会自动裁员；注意排兵布阵表(cm_teamsheets)引擎硬上限为 52 格，超出 52 人会保存在俱乐部阵容中心，若想全部上场建议同时卖掉/解约原队普通球员，并保留开启此开关读档。",
+                "转会/球探/教练均为纯内存实时生效，关闭可一键还原。人数扩充解除 52 人签约限制与自动裁员（排兵布阵表引擎硬上限仍为 52 格，超出球员保存在阵容中心）；瞬间探查让候选名单与全库球员立刻显露全部精确属性/身价/周薪，免等报告直接谈判。",
             ));
 
         let batch_panel = panel("🏆 生涯模式纯内存一键增强 (自动识别我方球队与青训，零 Live Editor 依赖)")
