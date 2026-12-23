@@ -1,6 +1,6 @@
 [package]
 name = "fc27_trainer"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2021"
 description = "EA SPORTS FC 27 独立离线单机修改器 (Rust + GPUI + 全内存 TDB 直改)"
 

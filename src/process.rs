@@ -99,6 +99,18 @@ impl GameProcess {
         r
     }
 
+    /// 将目标代码洞区域设置为 PAGE_EXECUTE_READWRITE（用于含可写标志位的自触发汇编桩）
+    pub fn make_rwx(&self, addr: usize, len: usize) -> Result<()> {
+        let mut old = 0u32;
+        unsafe {
+            if VirtualProtectEx(self.handle, addr as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                bail!("VirtualProtectEx(RWX) 失败 @ {addr:#X}");
+            }
+            FlushInstructionCache(self.handle, addr as *const c_void, len);
+        }
+        Ok(())
+    }
+
     pub fn read<T: Copy + Default>(&self, addr: usize) -> Result<T> {
         let mut v = T::default();
         let buf = unsafe { std::slice::from_raw_parts_mut(&mut v as *mut T as *mut u8, std::mem::size_of::<T>()) };

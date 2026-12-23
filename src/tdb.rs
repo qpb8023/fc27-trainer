@@ -239,6 +239,13 @@ struct CareerLiveManagers {
     suspension_mgr: Option<usize>, // hub[0x72] (arr @ +0xE58)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DomRefreshState {
+    RefreshedNow,
+    ArmedPendingUi,
+    NotTriggered,
+}
+
 impl CareerLiveManagers {
     fn get_mgr(p: &GameProcess, hub: usize, id: usize) -> Option<usize> {
         let cnt: u32 = p.read(hub + id * 0x20 + 0x10).ok()?;
@@ -269,8 +276,192 @@ impl CareerLiveManagers {
         })
     }
 
+    /// 构造在游戏主线程执行一次 DynamicOverallManager::RefreshUserSquad(DOM, 0) 的安全汇编桩
+    fn build_dom_refresh_stub(
+        stub_addr: usize,
+        flag_addr: usize,
+        done_addr: usize,
+        update_addr: usize,
+        stolen: &[u8],
+        ret_addr: usize,
+    ) -> Option<Vec<u8>> {
+        let rel = |next_ip: usize, target: usize| -> Option<[u8; 4]> {
+            let d = target as i64 - next_ip as i64;
+            i32::try_from(d).ok().map(|v| v.to_le_bytes())
+        };
+        let mut c = Vec::with_capacity(0x70);
+        // cmp dword ptr [rip + disp32], 0  (无锁快路径，平时零总线锁开销)
+        let d_cmp = rel(stub_addr + c.len() + 7, flag_addr)?;
+        c.extend_from_slice(&[0x83, 0x3D]);
+        c.extend_from_slice(&d_cmp);
+        c.push(0x00);
+        // je .skip
+        let jz1 = c.len();
+        c.extend_from_slice(&[0x74, 0x00]);
+        // xor r10d, r10d
+        c.extend_from_slice(&[0x45, 0x31, 0xD2]);
+        // lock xchg dword ptr [rip + disp32], r10d (原子抢占并清零，防止重入递归)
+        let d_xchg = rel(stub_addr + c.len() + 8, flag_addr)?;
+        c.extend_from_slice(&[0xF0, 0x44, 0x87, 0x15]);
+        c.extend_from_slice(&d_xchg);
+        // test r10d, r10d
+        c.extend_from_slice(&[0x45, 0x85, 0xD2]);
+        // je .skip
+        let jz2 = c.len();
+        c.extend_from_slice(&[0x74, 0x00]);
+        // 保存原函数前 4 个寄存器参数 + 保持 16 字节栈对齐 + 0x20 shadow space
+        c.extend_from_slice(&[0x48, 0x83, 0xEC, 0x48]);
+        c.extend_from_slice(&[0x48, 0x89, 0x4C, 0x24, 0x20]); // mov [rsp+0x20], rcx
+        c.extend_from_slice(&[0x48, 0x89, 0x54, 0x24, 0x28]); // mov [rsp+0x28], rdx
+        c.extend_from_slice(&[0x4C, 0x89, 0x44, 0x24, 0x30]); // mov [rsp+0x30], r8
+        c.extend_from_slice(&[0x4C, 0x89, 0x4C, 0x24, 0x38]); // mov [rsp+0x38], r9
+        c.extend_from_slice(&[0x31, 0xD2]); // xor edx, edx (dl=0: 俱乐部一线队)
+        // call DynamicOverallManager::RefreshUserSquad (0x7C1753C)
+        let d_call = rel(stub_addr + c.len() + 5, update_addr)?;
+        c.push(0xE8);
+        c.extend_from_slice(&d_call);
+        // lock inc dword ptr [rip + disp32] (done_count++)
+        let d_inc = rel(stub_addr + c.len() + 7, done_addr)?;
+        c.extend_from_slice(&[0xF0, 0xFF, 0x05]);
+        c.extend_from_slice(&d_inc);
+        // 恢复原函数参数与栈指针
+        c.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x20]);
+        c.extend_from_slice(&[0x48, 0x8B, 0x54, 0x24, 0x28]);
+        c.extend_from_slice(&[0x4C, 0x8B, 0x44, 0x24, 0x30]);
+        c.extend_from_slice(&[0x4C, 0x8B, 0x4C, 0x24, 0x38]);
+        c.extend_from_slice(&[0x48, 0x83, 0xC4, 0x48]);
+        // .skip: 执行被替换的原指令并跳回
+        let skip = c.len();
+        c[jz1 + 1] = i8::try_from(skip as isize - (jz1 as isize + 2)).ok()? as u8;
+        c[jz2 + 1] = i8::try_from(skip as isize - (jz2 as isize + 2)).ok()? as u8;
+        c.extend_from_slice(stolen);
+        let d_jmp = rel(stub_addr + c.len() + 5, ret_addr)?;
+        c.push(0xE9);
+        c.extend_from_slice(&d_jmp);
+        Some(c)
+    }
+
+    /// 在游戏主线程触发一次 DynamicOverallManager 缓存重算 (立即刷新绿色上升箭头与动态能力加成)
+    fn trigger_dom_refresh(p: &GameProcess) -> DomRefreshState {
+        const DOM_GET_OVR_RVA: usize = 0x7C20_D84;
+        const DOM_GET_ATTR_RVA: usize = 0x7C1F_5E0;
+        const DOM_UPDATE_RVA: usize = 0x7C17_53C;
+        const CAVE_RVA: usize = 0x8C36_600;
+        const ORIG_OVR_5: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+        const ORIG_ATTR_7: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08];
+
+        let cave_addr = p.module_base + CAVE_RVA;
+        let stub1_addr = cave_addr;
+        let flag_addr = cave_addr + 0x80;
+        let done_addr = cave_addr + 0x84;
+        let stub2_addr = cave_addr + 0xA0;
+
+        // 优先走 AOB 定位 (若已打过我们的 E9 补丁则回退至已验证 RVA)
+        let dom_get_ovr = p
+            .aob_scan_all("48 89 5C 24 08 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E9 48 81 EC D0 00 00 00")
+            .ok()
+            .and_then(|v| (v.len() == 1).then_some(v[0]))
+            .unwrap_or(p.module_base + DOM_GET_OVR_RVA);
+        let dom_get_attr = p
+            .aob_scan_all("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 EC 50 49 63 F0 41 8A")
+            .ok()
+            .and_then(|v| (v.len() == 1).then_some(v[0]))
+            .unwrap_or(p.module_base + DOM_GET_ATTR_RVA);
+        let dom_update = p
+            .aob_scan_all("4C 8B F9 44 8A DA 48 8B 49 08 48 8B 81 38 10 00 00 4C 8B 00 41 80 78 2C")
+            .ok()
+            .and_then(|v| (v.len() == 1).then(|| v[0].saturating_sub(0x23)))
+            .unwrap_or(p.module_base + DOM_UPDATE_RVA);
+
+        let mut cur_ovr = [0u8; 5];
+        let mut cur_attr = [0u8; 7];
+        if p.read_bytes(dom_get_ovr, &mut cur_ovr).is_err() || p.read_bytes(dom_get_attr, &mut cur_attr).is_err() {
+            return DomRefreshState::NotTriggered;
+        }
+        let Ok(rel_ovr) = i32::try_from(stub1_addr as i64 - (dom_get_ovr as i64 + 5)) else {
+            return DomRefreshState::NotTriggered;
+        };
+        let Ok(rel_attr) = i32::try_from(stub2_addr as i64 - (dom_get_attr as i64 + 5)) else {
+            return DomRefreshState::NotTriggered;
+        };
+        let mut jmp_ovr = [0xE9u8; 5];
+        jmp_ovr[1..5].copy_from_slice(&rel_ovr.to_le_bytes());
+        let mut jmp_attr = [0xE9u8, 0, 0, 0, 0, 0x90, 0x90];
+        jmp_attr[1..5].copy_from_slice(&rel_attr.to_le_bytes());
+
+        let ovr_ok = cur_ovr == ORIG_OVR_5 || cur_ovr == jmp_ovr;
+        let attr_ok = cur_attr == ORIG_ATTR_7 || cur_attr == jmp_attr;
+        if !ovr_ok || !attr_ok {
+            return DomRefreshState::NotTriggered;
+        }
+
+        // 检查代码洞为空白零填充或已写入我们的桩
+        let mut cave_head = [0u8; 16];
+        if p.read_bytes(cave_addr, &mut cave_head).is_err() {
+            return DomRefreshState::NotTriggered;
+        }
+        let already_written = cave_head[0] == 0x83 && cave_head[1] == 0x3D;
+        let is_zero = cave_head.iter().all(|&b| b == 0);
+        if !already_written && !is_zero {
+            return DomRefreshState::NotTriggered;
+        }
+
+        if !already_written {
+            let Some(stub1) =
+                Self::build_dom_refresh_stub(stub1_addr, flag_addr, done_addr, dom_update, &ORIG_OVR_5, dom_get_ovr + 5)
+            else {
+                return DomRefreshState::NotTriggered;
+            };
+            let Some(stub2) = Self::build_dom_refresh_stub(
+                stub2_addr,
+                flag_addr,
+                done_addr,
+                dom_update,
+                &ORIG_ATTR_7,
+                dom_get_attr + 7,
+            ) else {
+                return DomRefreshState::NotTriggered;
+            };
+            if stub1.len() > 0x78 || stub2.len() > 0x78 {
+                return DomRefreshState::NotTriggered;
+            }
+            if p.make_rwx(cave_addr, 0x180).is_err() {
+                return DomRefreshState::NotTriggered;
+            }
+            if p.write_bytes(stub1_addr, &stub1).is_err()
+                || p.write_bytes(stub2_addr, &stub2).is_err()
+                || p.write::<u32>(flag_addr, 0).is_err()
+                || p.write::<u32>(done_addr, 0).is_err()
+            {
+                return DomRefreshState::NotTriggered;
+            }
+        } else {
+            let _ = p.make_rwx(cave_addr, 0x180);
+        }
+
+        if cur_ovr == ORIG_OVR_5 && p.patch_code(dom_get_ovr, &jmp_ovr).is_err() {
+            return DomRefreshState::NotTriggered;
+        }
+        if cur_attr == ORIG_ATTR_7 && p.patch_code(dom_get_attr, &jmp_attr).is_err() {
+            return DomRefreshState::NotTriggered;
+        }
+
+        let prev_done = p.read::<u32>(done_addr).unwrap_or(0);
+        if p.write::<u32>(flag_addr, 1).is_err() {
+            return DomRefreshState::NotTriggered;
+        }
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if p.read::<u32>(done_addr).unwrap_or(prev_done) != prev_done {
+                return DomRefreshState::RefreshedNow;
+            }
+        }
+        DomRefreshState::ArmedPendingUi
+    }
+
     /// 写入单个或全部球员的实时生涯状态(Form)、士气(Morale)、体能/伤病(Fitness)和黄牌/停赛(Suspension)
-    /// 返回 (form_updated, morale_updated, fitness_updated, susp_cleared)
+    /// 并触发 DynamicOverallManager 重算动态总评箭头与各项能力加成
+    /// 返回 (form_updated, morale_updated, fitness_updated, susp_cleared, dom_refresh_state)
     fn apply_form_morale_heal(
         &self,
         p: &GameProcess,
@@ -279,20 +470,25 @@ impl CareerLiveManagers {
         squad_pids: &HashSet<u32>,
         form_0_to_5: Option<i32>,
         heal_and_clear: bool,
-    ) -> (usize, usize, usize, usize) {
+    ) -> (usize, usize, usize, usize, DomRefreshState) {
         let mut form_cnt = 0usize;
         let mut morale_cnt = 0usize;
         let mut fit_cnt = 0usize;
         let mut susp_cnt = 0usize;
 
         if let Some(level) = form_0_to_5 {
+            // 实测 FC27 DynamicOverallManager 查找表:
+            //   Form tier 为 1..5 (1=-3, 2=-2, 3=0, 4=+1..+15, 5=+2..+18 火热!)
+            //   Morale 5种性格的 Tier 4 (Very Happy, +1..+7 最高加成) 区间分别为 [85,105)/[85,105)/[80,100)/[85,100)/[80,95)
+            //   写入 100 会导致性格 2/3/4 溢出到 Tier 5 (Complacent 自满, 低潜差球员加成降为 +0)!
+            //   写入 92 精准命中全部 5 种性格的 Tier 4 (Very Happy 最高能力加成)!
             let (form_score, form_tier, rating, morale_score): (i32, u8, f32, i32) = match level.clamp(0, 5) {
-                0 => (25, 0, 4.5, 20),
-                1 => (42, 1, 5.2, 38),
-                2 => (52, 2, 5.8, 52),
-                3 => (60, 2, 6.5, 65),
-                4 => (68, 3, 7.8, 82),
-                _ => (100, 4, 9.5, 100), // 5 = 状态火热 (Excellent > 70, tier=4) + 士气拉满
+                0 => (20, 1, 4.5, 10),
+                1 => (40, 2, 5.2, 30),
+                2 => (52, 3, 6.0, 52),
+                3 => (60, 3, 6.5, 65),
+                4 => (72, 4, 7.8, 75),
+                _ => (100, 5, 9.5, 92),
             };
 
             // 1. PlayerFormManager: *(PFM + 0x1C0) -> node { teamid, beg @ +0x08, end @ +0x10 }, stride 0x78
@@ -414,7 +610,13 @@ impl CareerLiveManagers {
             }
         }
 
-        (form_cnt, morale_cnt, fit_cnt, susp_cnt)
+        let dom_state = if form_cnt > 0 || morale_cnt > 0 {
+            Self::trigger_dom_refresh(p)
+        } else {
+            DomRefreshState::NotTriggered
+        };
+
+        (form_cnt, morale_cnt, fit_cnt, susp_cnt, dom_state)
     }
 }
 
@@ -1457,7 +1659,7 @@ impl PlayerCatalog {
         if patch.form.is_some() || patch.heal_and_clear_cards {
             if let Some(cm) = CareerLiveManagers::resolve(p) {
                 let empty_set = HashSet::new();
-                let (fc, mc, fitc, sc) = cm.apply_form_morale_heal(
+                let (fc, mc, fitc, sc, dom_st) = cm.apply_form_morale_heal(
                     p,
                     Some(player_id),
                     None,
@@ -1466,7 +1668,12 @@ impl PlayerCatalog {
                     patch.heal_and_clear_cards,
                 );
                 if fc > 0 || mc > 0 || fitc > 0 || sc > 0 {
-                    changes.push(format!("生涯实时同步(状态:{fc}/士气:{mc}/体能伤病:{fitc}/停赛:{sc})"));
+                    let dom_note = match dom_st {
+                        DomRefreshState::RefreshedNow => "/动态箭头能力已重算",
+                        DomRefreshState::ArmedPendingUi => "/切阵容页自动重算绿箭头与能力",
+                        DomRefreshState::NotTriggered => "",
+                    };
+                    changes.push(format!("生涯实时同步(状态:{fc}/士气:{mc}/体能伤病:{fitc}/停赛:{sc}{dom_note})"));
                 }
             }
         }
@@ -1601,10 +1808,15 @@ impl PlayerCatalog {
             if batch.team_max_form_and_heal {
                 if let Some(cm) = CareerLiveManagers::resolve(p) {
                     let squad_pids: HashSet<u32> = indices.iter().map(|&i| self.players[i].player_id).collect();
-                    let (fc, mc, fitc, sc) =
+                    let (fc, mc, fitc, sc, dom_st) =
                         cm.apply_form_morale_heal(p, None, Some(team_id), &squad_pids, Some(5), true);
+                    let dom_note = match dom_st {
+                        DomRefreshState::RefreshedNow => " | 动态总评绿箭头与能力加成已实时重算!",
+                        DomRefreshState::ArmedPendingUi => " | 切一下阵容/球队管理页即刻刷新绿箭头与能力加成!",
+                        DomRefreshState::NotTriggered => " | (切一下阵容页即刷新)",
+                    };
                     live_note = format!(
-                        " | 生涯实时状态火热={fc}人, 士气拉满={mc}人, 满体能治愈={fitc}人, 清牌={sc}条 (切一下阵容页即刷新)"
+                        " | 生涯实时状态火热={fc}人, 士气极佳={mc}人, 满体能治愈={fitc}人, 清牌={sc}条{dom_note}"
                     );
                 } else {
                     live_note = " | ⚠️ 未检测到实时生涯管理器(请确认已进入生涯模式主界面)".into();
