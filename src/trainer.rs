@@ -89,6 +89,8 @@ pub struct Trainer {
     pub proc: Option<Arc<GameProcess>>,
     pub gameplay_ptr_addr: usize,
     timer_patch: Option<TimerPatch>,
+    // CheckerGoalScored (0x22955BA) 进球封锁 Hook: (hook_addr, cave_addr)
+    goal_hook: Option<(usize, usize)>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     team_mode: Arc<Mutex<String>>,
@@ -127,6 +129,7 @@ impl Trainer {
             proc: None,
             gameplay_ptr_addr: 0,
             timer_patch: None,
+            goal_hook: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             team_mode: Arc::new(Mutex::new(mode)),
@@ -166,6 +169,14 @@ impl Trainer {
                     self.timer_patch = Some(TimerPatch { addr, original: vec![0x74] });
                     pre_frozen = true;
                 }
+            }
+        }
+        // 自动检测 FC27.exe 是否残留上次未清理的 CheckerGoalScored Hook (0xE9)
+        if let Ok(hit) = p.aob_scan(GOAL_CHECKER_SIG) {
+            let hook_addr = hit + 15;
+            let mut cur = [0u8; 1];
+            if p.read_bytes(hook_addr, &mut cur).is_ok() && cur[0] == 0xE9 {
+                self.goal_hook = Some((hook_addr, p.module_base + GOAL_CAVE_RVA));
             }
         }
         let msg = format!(
@@ -825,25 +836,94 @@ impl Trainer {
     }
 
     // ============================================================
-    // 16. Cat 1: 球门封锁 / 禁止进球 (lxSetDisabledGoals @ 0x6DB0808)
-    //     IsGoalDisabled (0x6C15EC8):
-    //       - 读 MatchRules + 0x17E0 + scoring_team * 8 (eastl::bitset<4>)
-    //       - 0x6C15EF2: popcnt(mask) == 4 (即 0x0F: OwnGoal|HeaderVolley|Normal|Setplay)
-    //         直接命中引擎快速通道返回 true；u64::MAX 的 popcnt=64 会跳过快速通道！
-    //     语义 (0x2295790 CheckerInvalidGoalScored):
-    //       - team=0 (+0x17E0): 禁止主队进球 (封客队球门，主队射进判无效/门球或角球)
-    //       - team=1 (+0x17E8): 禁止客队进球 (封主队球门，客队射进判无效/门球或角球)
+    // 16. Cat 1: 球门封锁 / 禁止进球 (全模式通用：生涯模式 + 开球 + 特殊规则)
+    //     原因：原版 MatchRules + 0x17E0/+0x17E8 仅在 House Rules 的
+    //     CheckerInvalidGoalScored (0x2295790) 生效；常规生涯/开球比赛由
+    //     CheckerGoalScored (0x22954FC) 直接判进球且不读 +0x17E0/+0x17E8。
+    //     修复：在 CheckerGoalScored + 0xBE (0x22955BA, 6 字节) 安装可逆跳板到
+    //     .text 尾部空闲零填充 (0x8C36580, 24 字节)，检查 [rdi + rbx*8 + 0x150]
+    //     (即 MatchRules + 0x17E0 + scoring_team*8)：非 0 时将 rax 清零并走引擎
+    //     原生 return false 分支 (0x229576F)，球进网不计分并直接改判门球/角球！
+    //     语义：
+    //       - team=0 (+0x17E0): 禁止主队进球 (封客队球门)
+    //       - team=1 (+0x17E8): 禁止客队进球 (封主队球门)
     // ============================================================
+    fn install_goal_hook(&mut self, p: &GameProcess) -> Result<()> {
+        if self.goal_hook.is_some() {
+            return Ok(());
+        }
+        let hit = p
+            .aob_scan(GOAL_CHECKER_SIG)
+            .map_err(|_| anyhow!("未定位到 CheckerGoalScored 特征码"))?;
+        let hook_addr = hit + 15;
+        let cave_addr = p.module_base + GOAL_CAVE_RVA;
+
+        let mut cave_cur = [0u8; 24];
+        p.read_bytes(cave_addr, &mut cave_cur)?;
+        let cave_free = cave_cur.iter().all(|&b| b == 0)
+            || cave_cur[..9] == [0x48, 0x83, 0xBC, 0xDF, 0x50, 0x01, 0x00, 0x00, 0x00];
+        if !cave_free {
+            bail!("代码洞穴 {cave_addr:#X} 非空，中止安装进球封锁补丁");
+        }
+
+        let rel_to_cave = cave_addr as i64 - (hook_addr as i64 + 5);
+        let rel_back = (hook_addr as i64 + 6) - (cave_addr as i64 + 24);
+        if !(i32::MIN as i64..=i32::MAX as i64).contains(&rel_to_cave)
+            || !(i32::MIN as i64..=i32::MAX as i64).contains(&rel_back)
+        {
+            bail!("代码洞穴距离超出 rel32 范围");
+        }
+
+        let mut stub = [0u8; 24];
+        // cmp qword ptr [rdi + rbx*8 + 0x150], 0
+        stub[0..9].copy_from_slice(&[0x48, 0x83, 0xBC, 0xDF, 0x50, 0x01, 0x00, 0x00, 0x00]);
+        // je +2 (允许进球)
+        stub[9..11].copy_from_slice(&[0x74, 0x02]);
+        // xor eax, eax (拦截进球 -> rax = 0)
+        stub[11..13].copy_from_slice(&[0x31, 0xC0]);
+        // 原始指令: mov r12, rax; test rax, rax
+        stub[13..19].copy_from_slice(&GOAL_CHECKER_ORIG);
+        // jmp hook_addr + 6 (回到 je 0x229576F)
+        stub[19] = 0xE9;
+        stub[20..24].copy_from_slice(&(rel_back as i32).to_le_bytes());
+
+        // 先写洞穴代码，再写 6 字节跳转，确保多线程安全
+        p.patch_code(cave_addr, &stub)?;
+        let mut jmp = [0x90u8; 6];
+        jmp[0] = 0xE9;
+        jmp[1..5].copy_from_slice(&(rel_to_cave as i32).to_le_bytes());
+        p.patch_code(hook_addr, &jmp)?;
+        self.goal_hook = Some((hook_addr, cave_addr));
+        Ok(())
+    }
+
+    fn remove_goal_hook(&mut self, p: &GameProcess) {
+        if let Some((hook_addr, cave_addr)) = self.goal_hook.take() {
+            let _ = p.patch_code(hook_addr, &GOAL_CHECKER_ORIG);
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = p.patch_code(cave_addr, &[0u8; 24]);
+        }
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
-        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
-        p.write::<u64>(rules + 0x17E0, if home { DISABLE_ALL_GOALS_MASK } else { 0 })?;
-        p.write::<u64>(rules + 0x17E8, if away { DISABLE_ALL_GOALS_MASK } else { 0 })?;
+        if home || away {
+            let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+            self.install_goal_hook(&p)?;
+            p.write::<u64>(rules + 0x17E0, if home { DISABLE_ALL_GOALS_MASK } else { 0 })?;
+            p.write::<u64>(rules + 0x17E8, if away { DISABLE_ALL_GOALS_MASK } else { 0 })?;
+        } else {
+            if let Ok(rules) = get_match_rules(&p, self.gameplay_ptr_addr) {
+                let _ = p.write::<u64>(rules + 0x17E0, 0);
+                let _ = p.write::<u64>(rules + 0x17E8, 0);
+            }
+            self.remove_goal_hook(&p);
+        }
         self.disable_home_goal = home;
         self.disable_away_goal = away;
         Ok(format!(
-            "禁止进球已更新: 禁主队进球(封客门)={} / 禁客队进球(封主门)={}（球进网后裁判判无效并改判门球/角球，不计分）",
+            "禁止进球已更新 (全模式直拦): 禁主队进球(封客门)={} / 禁客队进球(封主门)={}（球进网直接判无效并改判门球/角球，不计分）",
             if home { "开" } else { "关" },
             if away { "开" } else { "关" }
         ))
@@ -1093,6 +1173,12 @@ impl Drop for Trainer {
         self.detach();
     }
 }
+
+// CheckerGoalScored (FC27.exe+0x22955AB): 匹配后 +15 = 0x22955BA (6 字节 mov r12, rax; test rax, rax)
+const GOAL_CHECKER_SIG: &str =
+    "48 8B 88 E8 09 00 00 45 8B C5 E8 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 0F 84 A9 01 00 00 89 9F 04 16 00 00 8B D3";
+const GOAL_CHECKER_ORIG: [u8; 6] = [0x4C, 0x8B, 0xE0, 0x48, 0x85, 0xC0];
+const GOAL_CAVE_RVA: usize = 0x8C36580;
 
 // ============================================================
 // 底层辅助函数
