@@ -102,8 +102,8 @@ pub struct Trainer {
     opp_athletic_backup: Arc<Mutex<HashMap<usize, [f32; 6]>>>,
     // DisableFatigueOnControlledPlayer (p20+0x101) 原始值备份
     ctrl_fatigue_flag_backup: Option<(usize, u8)>,
-    // 我方全员 5★ 花式备份: (pdata_addr, sync_addr) -> orig
-    skill_backup: Vec<(usize, Option<usize>, i32)>,
+    // 我方全员 5★ 花式备份: (pdata_addr, orig_pdata, Option<(sync_addr, orig_sync)>)
+    skill_backup: Vec<(usize, i32, Option<(usize, i32)>)>,
     // Cat 1 进阶玩法状态追踪
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
@@ -615,10 +615,10 @@ impl Trainer {
         let p = self.proc()?;
         if !on {
             let n = self.skill_backup.len();
-            for (pdata, sync_addr, orig) in self.skill_backup.drain(..) {
-                let _ = p.write::<i32>(pdata + 0x234, orig);
-                if let Some(sa) = sync_addr {
-                    let _ = p.write::<i32>(sa, orig);
+            for (pdata, orig_pdata, sync) in self.skill_backup.drain(..) {
+                let _ = p.write::<i32>(pdata + 0x234, orig_pdata);
+                if let Some((sa, orig_sync)) = sync {
+                    let _ = p.write::<i32>(sa, orig_sync);
                 }
             }
             return Ok(format!("已恢复 {n} 名球员的原始花式星级"));
@@ -628,21 +628,29 @@ impl Trainer {
             bail!("未在比赛中找到我方球员");
         }
         let mut count = 0usize;
+        let mut synced = 0usize;
         for pl in players {
-            let orig: i32 = p.read(pl.pdata + 0x234).unwrap_or(-1);
-            if !(0..=5).contains(&orig) {
+            let orig_pdata: i32 = p.read(pl.pdata + 0x234).unwrap_or(-1);
+            if !(0..=5).contains(&orig_pdata) {
                 continue;
             }
             let _ = p.write::<i32>(pl.pdata + 0x234, 4); // 4 = 5★ Skill Moves
-            // 同步写入实时动画花式等级 (0x6d97ff4: [[[[[player+0x98]+0x20]+0xB68]+0xF8]+0x48])
-            let sync = resolve_skill_sync_addr(&p, pl.player);
-            if let Some(sa) = sync {
-                let _ = p.write::<i32>(sa, 4);
-            }
-            self.skill_backup.push((pl.pdata, sync, orig));
+            // 同步写入实时动画花式等级 (0x6d97ff4: [[[[[player+0x98]+0x20]+0xB68]+0xF8]+0x48] -> *int)
+            // 注意末级 int* 为 4 字节对齐 (如 0x8C83D654)，必须用 is_valid_ptr4
+            let sync = resolve_skill_sync_addr(&p, pl.player).and_then(|sa| {
+                let orig_sync: i32 = p.read(sa).ok()?;
+                if (0..=5).contains(&orig_sync) {
+                    let _ = p.write::<i32>(sa, 4);
+                    synced += 1;
+                    Some((sa, orig_sync))
+                } else {
+                    None
+                }
+            });
+            self.skill_backup.push((pl.pdata, orig_pdata, sync));
             count += 1;
         }
-        Ok(format!("已将我方 {count} 名球员花式技巧设为 5★"))
+        Ok(format!("已将我方 {count} 名球员花式技巧设为 5★（实时动画同步 {synced}/{count}）"))
     }
 
     // ============================================================
@@ -1019,6 +1027,10 @@ fn is_valid_ptr(v: u64) -> bool {
     v >= 0x10000 && v < 0x0000_7FFF_FFFF_0000 && (v & 7) == 0
 }
 
+fn is_valid_ptr4(v: u64) -> bool {
+    v >= 0x10000 && v < 0x0000_7FFF_FFFF_0000 && (v & 3) == 0
+}
+
 /// 读取当前活跃的 MatchGameplay* (FC27.exe + 0xC38B018，所有正式比赛实时有效)
 fn get_match_gameplay(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
     if mg_ptr_addr == 0 {
@@ -1176,7 +1188,8 @@ fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
     let b = p.read::<u64>(a as usize + 0x20).ok().filter(|&v| is_valid_ptr(v))?;
     let c = p.read::<u64>(b as usize + 0xB68).ok().filter(|&v| is_valid_ptr(v))?;
     let d = p.read::<u64>(c as usize + 0xF8).ok().filter(|&v| is_valid_ptr(v))?;
-    let e = p.read::<u64>(d as usize + 0x48).ok().filter(|&v| is_valid_ptr(v))?;
+    // 0x6d98020: [d+0x48] 指向 ANT 动画黑板内的 int32 字段 (4 字节对齐，例如 0x8C83D654)
+    let e = p.read::<u64>(d as usize + 0x48).ok().filter(|&v| is_valid_ptr4(v))?;
     Some(e as usize)
 }
 
