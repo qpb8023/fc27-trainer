@@ -91,8 +91,11 @@ pub struct Trainer {
     timer_patch: Option<TimerPatch>,
     // CheckerGoalScored (0x22955BA) 进球封锁 Hook: (hook_addr, cave_addr)
     goal_hook: Option<(usize, usize)>,
+    // Bus_1bb9090 (0x1BB9090) 替补席/换人窗口 Hook: (hook_addr, cave_addr)
+    bus_hook: Option<(usize, usize)>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
+    unlimited_subs_flag: Arc<AtomicBool>,
     team_mode: Arc<Mutex<String>>,
     worker_stop: Arc<AtomicBool>,
     worker_thread: Option<JoinHandle<()>>,
@@ -102,6 +105,8 @@ pub struct Trainer {
     attr_backup: HashMap<usize, (usize, [i32; 34], [f32; 34])>,
     // 对手 0 体力时临时降速备份: fatigue_addr -> 原始运动属性 (accel/sprint/agility/balance/reactions/stamina)
     opp_athletic_backup: Arc<Mutex<HashMap<usize, [f32; 6]>>>,
+    // 无限换人备份: team_sub_addr -> 原始 8 个 i32 换人计数
+    sub_backup: Arc<Mutex<HashMap<usize, [i32; 8]>>>,
     // DisableFatigueOnControlledPlayer (p20+0x101) 原始值备份
     ctrl_fatigue_flag_backup: Option<(usize, u8)>,
     // 我方全员 5★ 花式备份: (pdata_addr, orig_pdata, Option<(sync_addr, orig_sync)>)
@@ -109,6 +114,7 @@ pub struct Trainer {
     // 局内 PlayStyles / PlayStyle+ 备份: pdata_addr -> 原始 47 字节 (pdata+0x1C4..+0x1F2)
     playstyle_backup: HashMap<usize, [u8; 47]>,
     // Cat 1 进阶玩法状态追踪
+    pub bench_9_enabled: bool,
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -130,17 +136,21 @@ impl Trainer {
             gameplay_ptr_addr: 0,
             timer_patch: None,
             goal_hook: None,
+            bus_hook: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
+            unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
             team_mode: Arc::new(Mutex::new(mode)),
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_thread: None,
             rules_backup: None,
             attr_backup: HashMap::new(),
             opp_athletic_backup: Arc::new(Mutex::new(HashMap::new())),
+            sub_backup: Arc::new(Mutex::new(HashMap::new())),
             ctrl_fatigue_flag_backup: None,
             skill_backup: Vec::new(),
             playstyle_backup: HashMap::new(),
+            bench_9_enabled: false,
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -179,6 +189,20 @@ impl Trainer {
                 self.goal_hook = Some((hook_addr, p.module_base + GOAL_CAVE_RVA));
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的 Bus_1bb9090 替补/换人 Hook (0xE9)
+        let bus_addr = p.aob_scan(BUS_HOOK_SIG).unwrap_or(p.module_base + BUS_HOOK_FALLBACK_RVA);
+        let bus_cave = p.module_base + BUS_CAVE_RVA;
+        let mut cur_bus = [0u8; 5];
+        if p.read_bytes(bus_addr, &mut cur_bus).is_ok() && cur_bus[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur_bus[1..5].try_into().unwrap());
+            if (bus_addr as i64 + 5 + rel as i64) as usize == bus_cave {
+                self.bus_hook = Some((bus_addr, bus_cave));
+                let bv = p.read::<u32>(bus_cave + 0x80).unwrap_or(0);
+                let sv = p.read::<u32>(bus_cave + 0x84).unwrap_or(0);
+                self.bench_9_enabled = bv != 0;
+                self.unlimited_subs_flag.store(sv != 0, Ordering::Relaxed);
+            }
+        }
         let msg = format!(
             "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
@@ -204,11 +228,14 @@ impl Trainer {
         let _ = self.set_disabled_goals(false, false);
         let _ = self.set_golden_goal(false, false);
         let _ = self.set_goal_value(1, 1);
+        let _ = self.set_unlimited_subs(false);
+        let _ = self.set_bench_9(false);
         let _ = self.set_camera_lookat(None);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
         self.our_stamina_flag.store(false, Ordering::Relaxed);
         self.opp_drain_flag.store(false, Ordering::Relaxed);
+        self.unlimited_subs_flag.store(false, Ordering::Relaxed);
         self.stop_worker();
         self.proc = None;
         self.gameplay_ptr_addr = 0;
@@ -221,6 +248,8 @@ impl Trainer {
         let _ = self.set_clock_speed(1.0);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
+        let _ = self.set_unlimited_subs(false);
+        let _ = self.set_bench_9(false);
         let _ = self.set_fatigue_multiplier(1.0);
         let _ = self.set_no_rules(false);
         let _ = self.set_our_team_99(false);
@@ -269,16 +298,23 @@ impl Trainer {
         let mode = self.team_mode.clone();
         let our_flag = self.our_stamina_flag.clone();
         let opp_flag = self.opp_drain_flag.clone();
+        let subs_flag = self.unlimited_subs_flag.clone();
         let opp_bk = self.opp_athletic_backup.clone();
+        let sub_bk = self.sub_backup.clone();
         let stop = self.worker_stop.clone();
         stop.store(false, Ordering::Relaxed);
         self.worker_thread = Some(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let our = our_flag.load(Ordering::Relaxed);
                 let opp = opp_flag.load(Ordering::Relaxed);
+                let unlim = subs_flag.load(Ordering::Relaxed);
                 if our || opp {
                     let m = mode.lock().clone();
                     let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp, &opp_bk);
+                }
+                if unlim {
+                    let m = mode.lock().clone();
+                    let _ = apply_unlimited_subs_tick(&p, gp_addr, &scfg, &m, &sub_bk);
                 }
                 std::thread::sleep(Duration::from_millis(scfg.interval_ms));
             }
@@ -905,6 +941,152 @@ impl Trainer {
         }
     }
 
+    // ============================================================
+    // 16b. 比赛内无限换人 (不限人数 & 不限窗口) + 替补席扩充至 9 人
+    //      - 局内 SubSys = *(g_MatchGameplay + 0xF88), 队步长 0x39F0:
+    //        +0x14CC / +0x1934 (RemainingSubs) / +0x1938 (AvailableSubs) /
+    //        +0x1984 (MaxSubs) / +0x1DEC (PendingRemainingSubs) /
+    //        +0x1DF0 (RemainingSubWindows) / +0x4674 (SubsUsed) / +0x467C (MaxSubsCap)
+    //      - 全局消息总线 Bus_1bb9090 (0x1BB9090):
+    //        edx == 0x9A -> 替补席人数 [home_bench, away_bench] (全模式通用: 生涯/开赛/锦标赛)
+    //        edx == 0x9B -> TotalAvailableSubWindows (暂停换人界面总窗口数)
+    // ============================================================
+    pub fn unlimited_subs(&self) -> bool {
+        self.unlimited_subs_flag.load(Ordering::Relaxed)
+    }
+
+    fn sync_bus_hook(&mut self, p: &GameProcess) -> Result<()> {
+        let bench_val: u32 = if self.bench_9_enabled { 9 } else { 0 };
+        let subs_val: u32 = if self.unlimited_subs() { 1 } else { 0 };
+        let need_hook = bench_val != 0 || subs_val != 0;
+
+        if !need_hook {
+            if let Some((hook_addr, cave_addr)) = self.bus_hook.take() {
+                let _ = p.patch_code(hook_addr, &BUS_HOOK_ORIG);
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(cave_addr, &[0u8; 0x90]);
+            }
+            return Ok(());
+        }
+
+        if let Some((_, cave_addr)) = self.bus_hook {
+            p.make_rwx(cave_addr, 0x100)?;
+            p.write::<u32>(cave_addr + 0x80, bench_val)?;
+            p.write::<u32>(cave_addr + 0x84, subs_val)?;
+            return Ok(());
+        }
+
+        let hook_addr = p.aob_scan(BUS_HOOK_SIG).unwrap_or(p.module_base + BUS_HOOK_FALLBACK_RVA);
+        let cave_addr = p.module_base + BUS_CAVE_RVA;
+        let bench_flag_addr = cave_addr + 0x80;
+        let subs_flag_addr = cave_addr + 0x84;
+        let ret_addr = hook_addr + 5;
+
+        let mut cur = [0u8; 5];
+        p.read_bytes(hook_addr, &mut cur)?;
+        let rel_to_cave = i32::try_from(cave_addr as i64 - (hook_addr as i64 + 5))
+            .map_err(|_| anyhow!("Bus_1bb9090 代码洞穴超出 rel32 范围"))?;
+        let mut jmp5 = [0xE9u8; 5];
+        jmp5[1..5].copy_from_slice(&rel_to_cave.to_le_bytes());
+
+        if cur != BUS_HOOK_ORIG && cur != jmp5 {
+            bail!("未匹配到 Bus_1bb9090 预期指令 (前5字节={cur:02X?})");
+        }
+
+        let rel = |cur_len: usize, instr_len: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - (cave_addr + cur_len + instr_len) as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("Bus_1bb9090 桩偏移超出 rel32"))?
+                .to_le_bytes())
+        };
+
+        let mut c = Vec::with_capacity(0x50);
+        // test r8, r8; je .orig
+        c.extend_from_slice(&[0x4D, 0x85, 0xC0]);
+        let jz1 = c.len();
+        c.extend_from_slice(&[0x74, 0x00]);
+        // cmp edx, 0x9A; jne .check_9b
+        c.extend_from_slice(&[0x81, 0xFA, 0x9A, 0x00, 0x00, 0x00]);
+        let jne_9b = c.len();
+        c.extend_from_slice(&[0x75, 0x00]);
+        // mov eax, [rip + bench_flag]; test eax, eax; je .orig
+        let d_bf = rel(c.len(), 6, bench_flag_addr)?;
+        c.extend_from_slice(&[0x8B, 0x05]);
+        c.extend_from_slice(&d_bf);
+        c.extend_from_slice(&[0x85, 0xC0]);
+        let jz2 = c.len();
+        c.extend_from_slice(&[0x74, 0x00]);
+        // mov [r8], eax; mov [r8+4], eax; ret
+        c.extend_from_slice(&[0x41, 0x89, 0x00, 0x41, 0x89, 0x40, 0x04, 0xC3]);
+        // .check_9b:
+        let off_9b = c.len();
+        c[jne_9b + 1] = i8::try_from(off_9b as isize - (jne_9b as isize + 2)).unwrap() as u8;
+        // cmp edx, 0x9B; jne .orig
+        c.extend_from_slice(&[0x81, 0xFA, 0x9B, 0x00, 0x00, 0x00]);
+        let jne3 = c.len();
+        c.extend_from_slice(&[0x75, 0x00]);
+        // cmp dword ptr [rip + subs_flag], 0; je .orig
+        let d_sf = rel(c.len(), 7, subs_flag_addr)?;
+        c.extend_from_slice(&[0x83, 0x3D]);
+        c.extend_from_slice(&d_sf);
+        c.push(0x00);
+        let jz4 = c.len();
+        c.extend_from_slice(&[0x74, 0x00]);
+        // mov dword ptr [r8], 99; ret
+        c.extend_from_slice(&[0x41, 0xC7, 0x00, 0x63, 0x00, 0x00, 0x00, 0xC3]);
+        // .orig:
+        let off_orig = c.len();
+        for jp in [jz1, jz2, jne3, jz4] {
+            c[jp + 1] = i8::try_from(off_orig as isize - (jp as isize + 2)).unwrap() as u8;
+        }
+        c.extend_from_slice(&BUS_HOOK_ORIG);
+        let d_ret = rel(c.len(), 5, ret_addr)?;
+        c.push(0xE9);
+        c.extend_from_slice(&d_ret);
+
+        p.make_rwx(cave_addr, 0x100)?;
+        p.write_bytes(cave_addr, &c)?;
+        p.write::<u32>(bench_flag_addr, bench_val)?;
+        p.write::<u32>(subs_flag_addr, subs_val)?;
+        if cur == BUS_HOOK_ORIG {
+            p.patch_code(hook_addr, &jmp5)?;
+        }
+        self.bus_hook = Some((hook_addr, cave_addr));
+        Ok(())
+    }
+
+    pub fn set_unlimited_subs(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        self.unlimited_subs_flag.store(on, Ordering::Relaxed);
+        self.sync_bus_hook(&p)?;
+        if on {
+            self.ensure_worker()?;
+            let mode = self.team_mode.lock().clone();
+            let applied =
+                apply_unlimited_subs_tick(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &mode, &self.sub_backup)
+                    .is_ok();
+            Ok(if applied {
+                "无限换人已开启：我方剩余换人次数与换人窗口已锁定充足（不限 5 人与 3 次窗口）".into()
+            } else {
+                "无限换人已预开启：进入比赛后自动生效（不限 5 人与 3 次窗口）".into()
+            })
+        } else {
+            restore_sub_backup(&p, &self.sub_backup);
+            Ok("无限换人已关闭并恢复默认换人限制".into())
+        }
+    }
+
+    pub fn set_bench_9(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        self.bench_9_enabled = on;
+        self.sync_bus_hook(&p)?;
+        if on {
+            Ok("替补席扩充至 9 人已开启（生涯/开赛/锦标赛通用：开赛前重新进入球队管理/阵容页即可看到 9 个替补位并带入比赛）".into())
+        } else {
+            Ok("替补席人数上限已恢复赛事默认设置".into())
+        }
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
@@ -1179,6 +1361,96 @@ const GOAL_CHECKER_SIG: &str =
     "48 8B 88 E8 09 00 00 45 8B C5 E8 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 0F 84 A9 01 00 00 89 9F 04 16 00 00 8B D3";
 const GOAL_CHECKER_ORIG: [u8; 6] = [0x4C, 0x8B, 0xE0, 0x48, 0x85, 0xC0];
 const GOAL_CAVE_RVA: usize = 0x8C36580;
+
+// Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
+const BUS_HOOK_SIG: &str =
+    "48 89 5C 24 08 57 48 83 EC 20 8B FA 48 8B D9 81 FA DD 00 00 00 75 32 8B 41 2C 41 89 00 83 7B 28";
+const BUS_HOOK_FALLBACK_RVA: usize = 0x1BB_9090;
+const BUS_HOOK_ORIG: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
+const BUS_CAVE_RVA: usize = 0x8C3_6780;
+
+// SubSys (*(mg+0xF88) + team*0x39F0) 换人限制 8 处核心计数偏移
+const SUB_COUNTER_OFFS: [usize; 8] = [
+    0x14CC, // remaining subs UI mirror
+    0x1934, // RemainingSubs
+    0x1938, // AvailableSubs
+    0x1984, // MaxSubs
+    0x1DEC, // PendingRemainingSubs
+    0x1DF0, // RemainingSubWindows
+    0x4674, // SubsUsed
+    0x467C, // MaxSubsCap
+];
+
+fn apply_unlimited_subs_tick(
+    p: &GameProcess,
+    mg_ptr_addr: usize,
+    cfg: &StaminaCfg,
+    mode: &str,
+    sub_bk_arc: &Arc<Mutex<HashMap<usize, [i32; 8]>>>,
+) -> Result<()> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let sub_sys: u64 = p.read(mg + 0xF88)?;
+    if !is_valid_ptr(sub_sys) {
+        bail!("SubstitutionSystem 未初始化");
+    }
+    let mut teams = match get_player_manager(p, mg) {
+        Ok(pm) => detect_target_teams(p, mg, pm, cfg, mode),
+        Err(_) => Vec::new(),
+    };
+    if teams.is_empty() {
+        teams = vec![0, 1];
+    }
+    let mut bk = sub_bk_arc.lock();
+    for t in teams {
+        if t > 1 {
+            continue;
+        }
+        let tb = sub_sys as usize + t as usize * 0x39F0;
+        if !bk.contains_key(&tb) {
+            let mut orig = [0i32; 8];
+            let mut sane = true;
+            for (i, &off) in SUB_COUNTER_OFFS.iter().enumerate() {
+                let v = p.read::<i32>(tb + off).unwrap_or(-1);
+                if !(-1..=200).contains(&v) {
+                    sane = false;
+                    break;
+                }
+                orig[i] = v;
+            }
+            if sane {
+                bk.insert(tb, orig);
+            }
+        }
+        // 仅在剩余次数低于 50 时自动补满至 99，确保暂停换人菜单连续排多名替补时 99->98->97 平滑递减不闪烁
+        for &off in &SUB_COUNTER_OFFS[0..6] {
+            if let Ok(cur) = p.read::<i32>(tb + off) {
+                if cur < 50 {
+                    let _ = p.write::<i32>(tb + off, 99);
+                }
+            }
+        }
+        if let Ok(used) = p.read::<i32>(tb + 0x4674) {
+            if used >= 10 {
+                let _ = p.write::<i32>(tb + 0x4674, 0);
+            }
+        }
+        if let Ok(cap) = p.read::<i32>(tb + 0x467C) {
+            if cap < 50 {
+                let _ = p.write::<i32>(tb + 0x467C, 99);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_sub_backup(p: &GameProcess, sub_bk_arc: &Arc<Mutex<HashMap<usize, [i32; 8]>>>) {
+    let mut bk = sub_bk_arc.lock();
+    for (tb, orig) in bk.drain() {
+        for (i, &off) in SUB_COUNTER_OFFS.iter().enumerate() {
+            let _ = p.write::<i32>(tb + off, orig[i]);
+        }
+    }
+}
 
 // ============================================================
 // 底层辅助函数

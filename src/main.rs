@@ -769,6 +769,8 @@ impl TrainerApp {
         let stamina = self.trainer.infinite_stamina();
         let opp_drain = self.trainer.opp_zero_stamina();
         let no_rules = self.trainer.no_rules_enabled();
+        let unlim_subs = self.trainer.unlimited_subs();
+        let bench_9 = self.trainer.bench_9_enabled;
         let team99 = self.trainer.our_team_99();
         let star5 = self.trainer.our_team_5star_skills();
         let cur_team_mode = self.trainer.team_mode();
@@ -985,6 +987,30 @@ impl TrainerApp {
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_no_rules(!no_rules);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "unlim_subs",
+                            if unlim_subs { "🔁 无限换人(不限人数/窗口)：开启" } else { "🔁 无限换人(不限人数/窗口)" },
+                            unlim_subs,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_unlimited_subs(!unlim_subs);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "bench_9",
+                            if bench_9 { "🪑 替补席扩充至 9 人：开启" } else { "🪑 替补席扩充至 9 人(赛前生效)" },
+                            bench_9,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_bench_9(!bench_9);
                             this.report(r);
                             cx.notify();
                         })),
