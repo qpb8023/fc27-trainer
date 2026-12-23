@@ -810,8 +810,8 @@ impl TrainerApp {
 
         let shot_side_row = row()
             .child(div().text_sm().text_color(rgb(DIM)).child("强制射门锁死角："))
-            .child(button("ss_0", "关闭", shot_side == 0).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let r = this.trainer.set_force_shot_side(0);
+            .child(button("ss_0", "关闭", shot_side == -2).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.set_force_shot_side(-2);
                 this.report(r);
                 cx.notify();
             })))

@@ -7,9 +7,9 @@ process_name = "FC27.exe"
 module_name  = "FC27.exe"
 
 [gameplay]
-# lxGetHalfType 中的全局 g_Gameplay 指针引用 (自动重定位 + 静态回退)
-signature       = "48 8B 05 ?? ?? ?? ?? 4C 8B 41 10 48 8B 50 58 48 63 42 4C 49 89 00 B8 01 00 00 00 41 C7 40 08 13"
-fallback_offset = 0xD38BEF0
+# MatchGameplay::Init (FC27.exe+0x6A817B6) 中的全局 g_MatchGameplay 指针 (所有正式比赛均实时有效)
+signature       = "48 89 5E 10 48 8D 0D ?? ?? ?? ?? 48 89 1D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48"
+fallback_offset = 0xC38B018
 
 [database]
 # GetFifaDatabase (FC27.exe+0xAF24C4) 中的全局 g_FifaDatabase 指针 (主菜单亦支持 ServiceLocator 直查)

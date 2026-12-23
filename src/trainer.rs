@@ -102,7 +102,7 @@ pub struct Trainer {
     skill_backup: Vec<(usize, Option<usize>, i32)>,
     // Cat 1 进阶玩法状态追踪
     pub no_kick_error: bool,
-    pub force_shot_side: i32, // 0=关, 1=左角, 2=右角
+    pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
     pub penalty_overlay: bool,
     pub disable_home_goal: bool,
@@ -130,7 +130,7 @@ impl Trainer {
             attr_backup: HashMap::new(),
             skill_backup: Vec::new(),
             no_kick_error: false,
-            force_shot_side: 0,
+            force_shot_side: -2,
             no_cpu_gk_rush: false,
             penalty_overlay: false,
             disable_home_goal: false,
@@ -164,7 +164,7 @@ impl Trainer {
         let _ = self.set_our_team_99(false);
         let _ = self.set_our_team_5star_skills(false);
         let _ = self.set_disable_kick_error(false);
-        let _ = self.set_force_shot_side(0);
+        let _ = self.set_force_shot_side(-2);
         let _ = self.set_disable_cpu_gk_rush(false);
         let _ = self.set_penalty_overlay(false);
         let _ = self.set_disabled_goals(false, false);
@@ -656,18 +656,6 @@ impl Trainer {
         let av = away_val.clamp(1, 99);
         p.write::<i32>(rules + 0x16DC, hv)?;
         p.write::<i32>(rules + 0x16E0, av)?;
-        // 同步到 HUD 显示指针 (*(*g_Gameplay + 0x68) + 0x110)
-        if let Ok(gp) = get_gameplay(&p, self.gameplay_ptr_addr) {
-            if let Ok(p0) = p.read::<u64>(gp) {
-                if is_valid_ptr(p0) {
-                    if let Ok(hud) = p.read::<u64>(p0 as usize + 0x68) {
-                        if is_valid_ptr(hud) {
-                            let _ = p.write::<i32>(hud as usize + 0x110, hv);
-                        }
-                    }
-                }
-            }
-        }
         self.home_goal_val = hv;
         self.away_goal_val = av;
         Ok(format!("进球分值已设: 主队 1球={hv}分 / 客队 1球={av}分"))
@@ -709,26 +697,33 @@ impl Trainer {
     // ============================================================
     pub fn read_camera_stadium_info(&self) -> Option<CameraStadiumInfo> {
         let p = self.proc.as_ref()?;
-        let cam = get_cam_sys(p, self.gameplay_ptr_addr).ok()?;
-        let camera_name = read_eastl_string(p, cam + 0xB0).unwrap_or_else(|| "未知".into());
-        let transition_speed: f32 = p.read(cam + 0x68).unwrap_or(0.0);
-        let lookat_active: u8 = p.read(cam + 0xA0).unwrap_or(0);
-        let lx: f32 = p.read(cam + 0x90).unwrap_or(0.0);
-        let ly: f32 = p.read(cam + 0x94).unwrap_or(0.0);
-        let lz: f32 = p.read(cam + 0x98).unwrap_or(0.0);
         let (stadium_id, half_length_min, cpu_difficulty) = match get_match_data(p, self.gameplay_ptr_addr) {
             Ok(md) => (
                 p.read::<i32>(md + 0xFF04).unwrap_or(0),
                 p.read::<i32>(md + 0xFF24).unwrap_or(0),
                 p.read::<i32>(md + 0xFF34).unwrap_or(0),
             ),
-            Err(_) => (0, 0, 0),
+            Err(_) => return None,
         };
+        let (camera_name, transition_speed, lookat_active, lookat_pos) =
+            match get_cam_sys(p, self.gameplay_ptr_addr) {
+                Ok(cam) => (
+                    read_eastl_string(p, cam + 0xB0).unwrap_or_else(|| "默认".into()),
+                    p.read::<f32>(cam + 0x68).unwrap_or(0.0),
+                    p.read::<u8>(cam + 0xA0).unwrap_or(0) != 0,
+                    [
+                        p.read::<f32>(cam + 0x90).unwrap_or(0.0),
+                        p.read::<f32>(cam + 0x94).unwrap_or(0.0),
+                        p.read::<f32>(cam + 0x98).unwrap_or(0.0),
+                    ],
+                ),
+                Err(_) => ("当前模式未开放镜头覆盖".into(), 0.0, false, [0.0; 3]),
+            };
         Some(CameraStadiumInfo {
             camera_name,
             transition_speed,
-            lookat_active: lookat_active != 0,
-            lookat_pos: [lx, ly, lz],
+            lookat_active,
+            lookat_pos,
             stadium_id,
             half_length_min,
             cpu_difficulty,
@@ -812,7 +807,9 @@ struct LivePlayer {
 pub fn resolve_gameplay_ptr(p: &GameProcess, cfg: &Config) -> usize {
     if !cfg.gameplay.signature.trim().is_empty() {
         if let Ok(hit) = p.aob_scan(&cfg.gameplay.signature) {
-            if let Ok(target) = p.read_rip_target(hit, 3, 7) {
+            // AOB: `48 89 5E 10 48 8D 0D ?? ?? ?? ?? 48 89 1D ?? ?? ?? ??`
+            // `48 89 1D disp32` 位于 hit + 11，目标为 g_MatchGameplay (0xC38B018)
+            if let Ok(target) = p.read_rip_target(hit + 11, 3, 7) {
                 if target > p.module_base && target < p.module_base + p.module_size {
                     return target;
                 }
@@ -838,74 +835,80 @@ fn is_valid_ptr(v: u64) -> bool {
     v >= 0x10000 && v < 0x0000_7FFF_FFFF_0000 && (v & 7) == 0
 }
 
-fn get_gameplay(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    if gp_ptr_addr == 0 {
-        bail!("未定位到 g_Gameplay");
+/// 读取当前活跃的 MatchGameplay* (FC27.exe + 0xC38B018，所有正式比赛实时有效)
+fn get_match_gameplay(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
+    if mg_ptr_addr == 0 {
+        bail!("未定位到 g_MatchGameplay");
     }
-    let gp: u64 = p.read(gp_ptr_addr)?;
-    if !is_valid_ptr(gp) {
-        bail!("当前未进入比赛 (g_Gameplay 为空)");
+    let mg: u64 = p.read(mg_ptr_addr)?;
+    if !is_valid_ptr(mg) {
+        bail!("当前未进入比赛 (g_MatchGameplay 为空)");
     }
-    Ok(gp as usize)
+    Ok(mg as usize)
 }
 
-fn get_match_clock(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let clock: u64 = p.read(gp + 0x58)?;
+fn get_match_clock(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let clock: u64 = p.read(mg + 0xEC8)?;
     if !is_valid_ptr(clock) {
         bail!("当前未进入比赛 (MatchClock 为空)");
     }
     Ok(clock as usize)
 }
 
-fn get_match_rules(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let r0: u64 = p.read(gp + 0x40)?;
-    if !is_valid_ptr(r0) {
-        bail!("MatchRules 上层对象为空");
-    }
-    let rules: u64 = p.read(r0 as usize + 0xEE8)?;
+fn get_match_rules(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let rules: u64 = p.read(mg + 0xEE8)?;
     if !is_valid_ptr(rules) {
         bail!("MatchRules 为空 (未进入比赛)");
     }
     Ok(rules as usize)
 }
 
-fn get_debug_flags(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let dbg: u64 = p.read(gp + 0x70)?;
+fn get_debug_flags(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let dbg: u64 = p.read(mg + 0xA90)?;
     if !is_valid_ptr(dbg) {
         bail!("DebugFlags 为空 (请确认已进入比赛)");
     }
     Ok(dbg as usize)
 }
 
-fn get_match_data(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let m0: u64 = p.read(gp + 0x30)?;
-    if !is_valid_ptr(m0) {
-        bail!("MatchData 指针链为空 (+0x30)");
-    }
-    let m1: u64 = p.read(m0 as usize)?;
-    if !is_valid_ptr(m1) {
-        bail!("MatchData 指针链为空 (一级)");
-    }
-    let m2: u64 = p.read(m1 as usize)?;
-    if !is_valid_ptr(m2) {
+fn get_match_data(p: &GameProcess, mg_ptr_addr: usize) -> Result<usize> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let md: u64 = p.read(mg + 0xA60)?;
+    if !is_valid_ptr(md) {
         bail!("MatchData 为空 (未进入比赛)");
     }
-    Ok(m2 as usize)
+    Ok(md as usize)
 }
 
-fn get_cam_sys(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let p0: u64 = p.read(gp)?;
+/// 通过 mg -> +0xB48 (holder) -> *holder (MatchWorld) -> +0xD278 获取内嵌的 PlayerManager
+fn get_player_manager(p: &GameProcess, mg: usize) -> Result<usize> {
+    let holder: u64 = p.read(mg + 0xB48)?;
+    if !is_valid_ptr(holder) {
+        bail!("MatchWorld holder 为空");
+    }
+    let world: u64 = p.read(holder as usize)?;
+    if !is_valid_ptr(world) {
+        bail!("MatchWorld 为空");
+    }
+    Ok(world as usize + 0xD278)
+}
+
+fn get_cam_sys(p: &GameProcess, _mg_ptr_addr: usize) -> Result<usize> {
+    // Lua 镜头上下文仅在训练/技巧赛激活 (0xD38BEF0)
+    let gp: u64 = p.read(p.module_base + 0xD38BEF0)?;
+    if !is_valid_ptr(gp) {
+        bail!("当前比赛模式未激活 CameraSystem 覆盖接口");
+    }
+    let p0: u64 = p.read(gp as usize)?;
     if !is_valid_ptr(p0) {
         bail!("GameplaySys 为空");
     }
     let cam: u64 = p.read(p0 as usize + 0x60)?;
     if !is_valid_ptr(cam) {
-        bail!("CameraSystem 为空 (未进入比赛)");
+        bail!("CameraSystem 为空");
     }
     Ok(cam as usize)
 }
@@ -967,7 +970,8 @@ fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
     Some(e as usize)
 }
 
-fn detect_target_teams(p: &GameProcess, player_mgr: usize, cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
+/// 自动识别人类操控球队：优先通过 UserManager (mg+0xFE8 -> active_users +0xA50..+0xA58, local_human=+0x864==1, side=+0x83C)
+fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
     match mode {
         "home" => return vec![0],
         "away" => return vec![1],
@@ -975,21 +979,32 @@ fn detect_target_teams(p: &GameProcess, player_mgr: usize, cfg: &StaminaCfg, mod
         _ => {}
     }
     let mut human = Vec::new();
-    let Ok(teams_arr) = p.read::<u64>(player_mgr + cfg.teams_array_offset as usize) else {
-        return human;
-    };
-    if !is_valid_ptr(teams_arr) {
-        return human;
-    }
-    for team in 0..2u32 {
-        let Ok(team_ptr) = p.read::<u64>(teams_arr as usize + team as usize * 8) else { continue };
-        if !is_valid_ptr(team_ptr) {
-            continue;
-        }
-        let Ok(u_begin) = p.read::<u64>(team_ptr as usize + cfg.team_users_offset as usize) else { continue };
-        let Ok(u_end) = p.read::<u64>(team_ptr as usize + cfg.team_users_offset as usize + 8) else { continue };
-        if is_valid_ptr(u_begin) && u_end > u_begin && (u_end - u_begin) <= 64 * 8 {
-            human.push(team);
+    if let Ok(umgr) = p.read::<u64>(mg + 0xFE8) {
+        if is_valid_ptr(umgr) {
+            if let (Ok(ub), Ok(ue)) = (
+                p.read::<u64>(umgr as usize + 0xA50),
+                p.read::<u64>(umgr as usize + 0xA58),
+            ) {
+                if is_valid_ptr(ub) && ue > ub && (ue - ub) <= 64 * 8 {
+                    let cnt = ((ue - ub) / 8) as usize;
+                    for i in 0..cnt {
+                        let Ok(u) = p.read::<u64>(ub as usize + i * 8) else { continue };
+                        if !is_valid_ptr(u) {
+                            continue;
+                        }
+                        // 实机验证：local_human (+0x864) == 1 且 type (+0x840) == 0 为人类玩家；side (+0x83C) 为 0(主) / 1(客)
+                        let is_local: i32 = p.read(u as usize + 0x864).unwrap_or(0);
+                        let utype: i32 = p.read(u as usize + 0x840).unwrap_or(-1);
+                        let side: i32 = p.read(u as usize + 0x83C).unwrap_or(-1);
+                        if (is_local == 1 || utype == 0) && (side == 0 || side == 1) {
+                            let s = side as u32;
+                            if !human.contains(&s) {
+                                human.push(s);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     human
@@ -1044,53 +1059,33 @@ fn collect_team_players(
     out
 }
 
-fn collect_our_players(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<Vec<LivePlayer>> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let clock: u64 = p.read(gp + 0x58)?;
-    if !is_valid_ptr(clock) {
-        bail!("MatchClock 为空");
-    }
-    let p0: u64 = p.read(gp)?;
-    if !is_valid_ptr(p0) {
-        bail!("PlayerSys 为空");
-    }
-    let player_mgr: u64 = p.read(p0 as usize)?;
-    if !is_valid_ptr(player_mgr) {
-        bail!("PlayerManager 为空");
-    }
-    let teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
+fn collect_our_players(p: &GameProcess, mg_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<Vec<LivePlayer>> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let clock = get_match_clock(p, mg_ptr_addr)? as u64;
+    let player_mgr = get_player_manager(p, mg)?;
+    let teams = detect_target_teams(p, mg, player_mgr, cfg, mode);
     let mut all = Vec::new();
     for t in teams {
-        all.extend(collect_team_players(p, player_mgr as usize, clock, t, cfg));
+        all.extend(collect_team_players(p, player_mgr, clock, t, cfg));
     }
     Ok(all)
 }
 
 fn apply_stamina_tick(
     p: &GameProcess,
-    gp_ptr_addr: usize,
+    mg_ptr_addr: usize,
     cfg: &StaminaCfg,
     mode: &str,
     refill_our: bool,
     drain_opp: bool,
 ) -> Result<()> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let clock: u64 = p.read(gp + 0x58)?;
-    if !is_valid_ptr(clock) {
-        return Ok(());
-    }
-    let p0: u64 = p.read(gp)?;
-    if !is_valid_ptr(p0) {
-        return Ok(());
-    }
-    let player_mgr: u64 = p.read(p0 as usize)?;
-    if !is_valid_ptr(player_mgr) {
-        return Ok(());
-    }
-    let our_teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let clock = get_match_clock(p, mg_ptr_addr)? as u64;
+    let player_mgr = get_player_manager(p, mg)?;
+    let our_teams = detect_target_teams(p, mg, player_mgr, cfg, mode);
     if refill_our {
         for &t in &our_teams {
-            for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+            for pl in collect_team_players(p, player_mgr, clock, t, cfg) {
                 // 0x116354B: 清除生涯赛前疲劳底线 (pdata+0x14)
                 let _ = p.write::<i32>(pl.pdata + 0x14, 0);
                 // 0x1163564: 开启引擎原生禁用体力消耗开关 (PlayerFatigue+0xB4 = 1)
@@ -1103,7 +1098,7 @@ fn apply_stamina_tick(
     if drain_opp && !our_teams.is_empty() {
         for t in 0..2u32 {
             if !our_teams.contains(&t) {
-                for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+                for pl in collect_team_players(p, player_mgr, clock, t, cfg) {
                     let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
                     let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 1.0);
                     let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.0);
@@ -1114,31 +1109,21 @@ fn apply_stamina_tick(
     Ok(())
 }
 
-fn clear_disable_fatigue_flag(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<()> {
-    let gp = get_gameplay(p, gp_ptr_addr)?;
-    let clock: u64 = p.read(gp + 0x58)?;
-    if !is_valid_ptr(clock) {
-        return Ok(());
-    }
-    let p0: u64 = p.read(gp)?;
-    if !is_valid_ptr(p0) {
-        return Ok(());
-    }
-    let player_mgr: u64 = p.read(p0 as usize)?;
-    if !is_valid_ptr(player_mgr) {
-        return Ok(());
-    }
-    for t in detect_target_teams(p, player_mgr as usize, cfg, mode) {
-        for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+fn clear_disable_fatigue_flag(p: &GameProcess, mg_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<()> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let clock = get_match_clock(p, mg_ptr_addr)? as u64;
+    let player_mgr = get_player_manager(p, mg)?;
+    for t in detect_target_teams(p, mg, player_mgr, cfg, mode) {
+        for pl in collect_team_players(p, player_mgr, clock, t, cfg) {
             let _ = p.write::<u8>(pl.fatigue + 0xB4, 0);
         }
     }
     Ok(())
 }
 
-pub fn read_match_info_raw(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Option<MatchInfo> {
-    let gp: u64 = p.read(gp_ptr_addr).ok()?;
-    if !is_valid_ptr(gp) {
+pub fn read_match_info_raw(p: &GameProcess, mg_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Option<MatchInfo> {
+    let mg: u64 = p.read(mg_ptr_addr).ok()?;
+    if !is_valid_ptr(mg) {
         return Some(MatchInfo {
             in_match: false,
             half: 0,
@@ -1151,7 +1136,7 @@ pub fn read_match_info_raw(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg
             opp_players: 0,
         });
     }
-    let clock: u64 = p.read(gp as usize + 0x58).ok()?;
+    let clock: u64 = p.read(mg as usize + 0xEC8).ok()?;
     if !is_valid_ptr(clock) {
         return Some(MatchInfo {
             in_match: false,
@@ -1179,7 +1164,7 @@ pub fn read_match_info_raw(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg
     let display_seconds = prev_sec + (raw_elapsed / 60.0) * scale;
 
     let (mut home_score, mut away_score) = (0, 0);
-    if let Ok(rules) = get_match_rules(p, gp_ptr_addr) {
+    if let Ok(rules) = get_match_rules(p, mg_ptr_addr) {
         if let Ok(tbl) = get_score_table(p, rules) {
             home_score = read_team_score(p, tbl, 0);
             away_score = read_team_score(p, tbl, 1);
@@ -1189,20 +1174,14 @@ pub fn read_match_info_raw(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg
     let mut human_teams = Vec::new();
     let mut our_players = 0usize;
     let mut opp_players = 0usize;
-    if let Ok(p0) = p.read::<u64>(gp as usize) {
-        if is_valid_ptr(p0) {
-            if let Ok(player_mgr) = p.read::<u64>(p0 as usize) {
-                if is_valid_ptr(player_mgr) {
-                    human_teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
-                    for t in 0..2u32 {
-                        let n = collect_team_players(p, player_mgr as usize, clock, t, cfg).len();
-                        if human_teams.contains(&t) {
-                            our_players += n;
-                        } else {
-                            opp_players += n;
-                        }
-                    }
-                }
+    if let Ok(player_mgr) = get_player_manager(p, mg as usize) {
+        human_teams = detect_target_teams(p, mg as usize, player_mgr, cfg, mode);
+        for t in 0..2u32 {
+            let n = collect_team_players(p, player_mgr, clock, t, cfg).len();
+            if human_teams.contains(&t) {
+                our_players += n;
+            } else {
+                opp_players += n;
             }
         }
     }
