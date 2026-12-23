@@ -1896,13 +1896,39 @@ impl TrainerApp {
                 },
             )));
 
-        panel("🏆 生涯模式纯内存一键增强 (自动识别我方球队与青训，零 Live Editor 依赖)")
+        let unlock_xfer = self.trainer.unlock_transfers_enabled;
+        let transfer_panel = panel("🤝 生涯转会 & 自由球员签约限制解除 (实时内存 Hook，无需重载存档)")
+            .child(
+                row().child(
+                    button(
+                        "unlock_xfer",
+                        if unlock_xfer {
+                            "🔓 去掉转会/签约限制 (任意球队签自由传奇/球星)：开启"
+                        } else {
+                            "🔓 去掉转会/签约限制 (无视不愿加盟 / 联赛过低 / 严格转会)"
+                        },
+                        unlock_xfer,
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_unlock_transfers(!unlock_xfer);
+                        this.report(r);
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(div().text_xs().text_color(rgb(DIM)).child(
+                "开启后：英乙等低级联赛也可直接接洽并签约自由传奇球员与任意豪门球星（绕过不愿加盟/联赛级别过低/严格转会/一人一城/死敌/核心不卖/刚加盟/谈判冷却/挑战限制），仅对我方俱乐部生效，CPU 仍遵守正常转会规则。",
+            ));
+
+        let batch_panel = panel("🏆 生涯模式纯内存一键增强 (自动识别我方球队与青训，零 Live Editor 依赖)")
             .child(div().text_sm().text_color(rgb(ACCENT)).child(cm_status))
             .child(div().text_sm().text_color(rgb(DIM)).child("我方全队批量直改："))
             .child(squad_row)
             .child(div().text_sm().text_color(rgb(DIM)).child("青训学院 & 俱乐部直改："))
             .child(club_row)
-            .child(action_row)
+            .child(action_row);
+
+        div().flex().flex_col().gap_3().child(transfer_panel).child(batch_panel)
     }
 
     fn render_log_tab(&self, cx: &mut Context<Self>) -> Div {

@@ -84,6 +84,11 @@ struct RulesBackup {
     bytes: [u8; 7], // +0x1818..=+0x181E
 }
 
+struct TransferUnlockState {
+    cave_addr: usize,
+    patches: Vec<(usize, Vec<u8>)>,
+}
+
 pub struct Trainer {
     pub cfg: Config,
     pub proc: Option<Arc<GameProcess>>,
@@ -93,6 +98,8 @@ pub struct Trainer {
     goal_hook: Option<(usize, usize)>,
     // Bus_1bb9090 (0x1BB9090) 替补席/换人窗口 Hook: (hook_addr, cave_addr)
     bus_hook: Option<(usize, usize)>,
+    // 生涯模式去除转会/签约限制 Hook 备份 (可一键完全还原)
+    transfer_unlock: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     unlimited_subs_flag: Arc<AtomicBool>,
@@ -115,6 +122,7 @@ pub struct Trainer {
     playstyle_backup: HashMap<usize, [u8; 47]>,
     // Cat 1 进阶玩法状态追踪
     pub bench_9_enabled: bool,
+    pub unlock_transfers_enabled: bool,
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -137,6 +145,7 @@ impl Trainer {
             timer_patch: None,
             goal_hook: None,
             bus_hook: None,
+            transfer_unlock: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
@@ -151,6 +160,7 @@ impl Trainer {
             skill_backup: Vec::new(),
             playstyle_backup: HashMap::new(),
             bench_9_enabled: false,
+            unlock_transfers_enabled: false,
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -203,6 +213,28 @@ impl Trainer {
                 self.unlimited_subs_flag.store(sv != 0, Ordering::Relaxed);
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的生涯转会解锁 Hook
+        let buy_addr = p.module_base + EVAL_BUY_FALLBACK_RVA;
+        let xfer_cave = p.module_base + TRANSFER_CAVE_RVA;
+        let mut cur_buy = [0u8; 5];
+        if p.read_bytes(buy_addr, &mut cur_buy).is_ok() && cur_buy[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur_buy[1..5].try_into().unwrap());
+            if (buy_addr as i64 + 5 + rel as i64) as usize == xfer_cave {
+                self.transfer_unlock = Some(TransferUnlockState {
+                    cave_addr: xfer_cave,
+                    patches: vec![
+                        (buy_addr, EVAL_BUY_ORIG.to_vec()),
+                        (p.module_base + EVAL_PRE_FALLBACK_RVA, EVAL_PRE_ORIG.to_vec()),
+                        (p.module_base + EVAL_LOAN_TOP_FALLBACK_RVA, EVAL_LOAN_TOP_ORIG.to_vec()),
+                        (p.module_base + EVAL_LOAN_BODY_FALLBACK_RVA, EVAL_LOAN_BODY_ORIG.to_vec()),
+                        (p.module_base + WILLING_FALLBACK_RVA, WILLING_ORIG.to_vec()),
+                        (p.module_base + CANBUY_CHAL_FALLBACK_RVA, CANBUY_CHAL_ORIG.to_vec()),
+                        (p.module_base + CANBUY_CHAL_FALLBACK_RVA + 0x1E, CANBUY_BLK_ORIG.to_vec()),
+                    ],
+                });
+                self.unlock_transfers_enabled = true;
+            }
+        }
         let msg = format!(
             "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
@@ -230,6 +262,7 @@ impl Trainer {
         let _ = self.set_goal_value(1, 1);
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
+        let _ = self.set_unlock_transfers(false);
         let _ = self.set_camera_lookat(None);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
@@ -1087,6 +1120,205 @@ impl Trainer {
         }
     }
 
+    // ============================================================
+    // 16c. 生涯模式去掉转会/签约限制 (任意球队可签自由传奇/球星/租借)
+    //      仅对玩家执教的球队 (buyer_team == UserTeamId) 生效，保留 CPU 真实转会逻辑，
+    //      且保留同队/退役/已有预签等防坏档保护。
+    //      覆盖:
+    //      - EvaluateCanBuy (0x7F03C08): 覆盖买人 & 签自由球员全部限制
+    //        (不愿加盟/联赛级别太低/严格转会/一人一城/核心不卖/阵容不足/死敌/怨恨/刚加盟/预算LOB限制)
+    //      - EvalPreContract (0x7F03883): 覆盖预签合同/交换/委托谈判校验
+    //      - EvaluateCanLoan (0x7F03A61 & 0x7F03AD3): 覆盖租借限制 (保留自由球员不可租借校验)
+    //      - ComputeWillingness (0x7F00582): 玩家执教球队作为目标下家时球员加盟意愿强制 100%
+    //      - CanBuyPlayer (0x7EF77C5 & 0x7EF77E3): 绕过生涯挑战限制与谈判屏蔽冷却
+    // ============================================================
+    pub fn set_unlock_transfers(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.transfer_unlock.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                let _ = p.write_bytes(st.cave_addr, &[0u8; 0xC0]);
+            }
+            self.unlock_transfers_enabled = false;
+            return Ok("已关闭转会/签约无限制并完全恢复游戏默认规则".into());
+        }
+
+        if self.transfer_unlock.is_some() {
+            self.unlock_transfers_enabled = true;
+            return Ok("转会/签约无限制已处于开启状态".into());
+        }
+
+        let cave_base = p.module_base + TRANSFER_CAVE_RVA;
+        let buy_addr = p
+            .aob_scan(EVAL_BUY_SIG)
+            .map(|h| h + 3)
+            .unwrap_or(p.module_base + EVAL_BUY_FALLBACK_RVA);
+        let pre_addr = p
+            .aob_scan(EVAL_PRE_SIG)
+            .map(|h| h + 3)
+            .unwrap_or(p.module_base + EVAL_PRE_FALLBACK_RVA);
+        let loan_top_addr = p
+            .aob_scan(EVAL_LOAN_TOP_SIG)
+            .map(|h| h + 3)
+            .unwrap_or(p.module_base + EVAL_LOAN_TOP_FALLBACK_RVA);
+        let loan_body_addr = p
+            .aob_scan(EVAL_LOAN_BODY_SIG)
+            .unwrap_or(p.module_base + EVAL_LOAN_BODY_FALLBACK_RVA);
+        let will_addr = p
+            .aob_scan(WILLING_SIG)
+            .map(|h| h + 3)
+            .unwrap_or(p.module_base + WILLING_FALLBACK_RVA);
+        let chal_addr = p
+            .aob_scan(CANBUY_CHAL_SIG)
+            .map(|h| h + 5)
+            .unwrap_or(p.module_base + CANBUY_CHAL_FALLBACK_RVA);
+        let blk_addr = chal_addr + 0x1E;
+
+        // 校验原始字节，避免版本不匹配误改
+        let check_orig = |addr: usize, expected: &[u8], name: &str| -> Result<()> {
+            let mut cur = vec![0u8; expected.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur != expected {
+                bail!("转会解锁点 {name} ({addr:#X}) 字节不匹配: {cur:02X?}");
+            }
+            Ok(())
+        };
+        check_orig(buy_addr, &EVAL_BUY_ORIG, "EvaluateCanBuy")?;
+        check_orig(pre_addr, &EVAL_PRE_ORIG, "EvalPreContract")?;
+        check_orig(loan_top_addr, &EVAL_LOAN_TOP_ORIG, "EvaluateCanLoan.top")?;
+        check_orig(loan_body_addr, &EVAL_LOAN_BODY_ORIG, "EvaluateCanLoan.body")?;
+        check_orig(will_addr, &WILLING_ORIG, "ComputeWillingness")?;
+        check_orig(chal_addr, &CANBUY_CHAL_ORIG, "CanBuy.Challenge")?;
+        check_orig(blk_addr, &CANBUY_BLK_ORIG, "CanBuy.TransferBlock")?;
+
+        let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
+            let d = target as i64 - from_end as i64;
+            Ok(i32::try_from(d)
+                .map_err(|_| anyhow!("转会解锁代码洞穴偏移超出 rel32 范围"))?
+                .to_le_bytes())
+        };
+
+        let mut cave = [0x90u8; 0xC0];
+
+        // 1) Cave+0x00: EvaluateCanBuy (0x7F03C08) -> 玩家买人/签自由球员直接放行
+        {
+            let base = cave_base;
+            let mut c = Vec::with_capacity(20);
+            c.extend_from_slice(&EVAL_BUY_ORIG); // mov rdx, r14; mov r13d, eax
+            c.extend_from_slice(&[0x39, 0xC5]); // cmp ebp, eax (buyer == user?)
+            c.extend_from_slice(&[0x75, 0x05]); // jne .cpu
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, buy_addr + 0x266)?); // -> 0x7F03E6E (allowed)
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, buy_addr + 6)?); // -> 0x7F03C0E (CPU orig)
+            cave[0x00..c.len()].copy_from_slice(&c);
+        }
+
+        // 2) Cave+0x20: EvalPreContract (0x7F03883) -> 玩家预签/交换/委托校验直接放行
+        {
+            let base = cave_base + 0x20;
+            let mut c = Vec::with_capacity(20);
+            c.extend_from_slice(&EVAL_PRE_ORIG); // mov rdx, rbx; mov r14d, eax
+            c.extend_from_slice(&[0x39, 0xC6]); // cmp esi, eax (buyer == user?)
+            c.extend_from_slice(&[0x75, 0x05]); // jne .cpu
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, pre_addr + 0x18D)?); // -> 0x7F03A10 (allowed)
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, pre_addr + 6)?); // -> 0x7F03889 (CPU orig)
+            cave[0x20..0x20 + c.len()].copy_from_slice(&c);
+        }
+
+        // 3) Cave+0x40: EvaluateCanLoan.top (0x7F03A61) -> 玩家租借跳过严格转会设置检查
+        {
+            let base = cave_base + 0x40;
+            let mut c = Vec::with_capacity(32);
+            c.extend_from_slice(&[0x8B, 0xE8]); // mov ebp, eax
+            c.extend_from_slice(&[0x39, 0xC6]); // cmp esi, eax (buyer == user?)
+            c.extend_from_slice(&[0x75, 0x05]); // jne .orig
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loan_top_addr + 0x40)?); // -> 0x7F03AA1 (skip strict)
+            // .orig:
+            c.extend_from_slice(&[0x3B, 0x47, 0x58]); // cmp eax, [rdi+0x58]
+            c.extend_from_slice(&[0x74, 0x09]); // je .run_strict
+            c.extend_from_slice(&[0x3B, 0xC6]); // cmp eax, esi
+            c.extend_from_slice(&[0x74, 0x05]); // je .run_strict
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loan_top_addr + 0x40)?); // -> 0x7F03AA1
+            // .run_strict:
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loan_top_addr + 11)?); // -> 0x7F03A6C
+            cave[0x40..0x40 + c.len()].copy_from_slice(&c);
+        }
+
+        // 4) Cave+0x60: EvaluateCanLoan.body (0x7F03AD3) -> 玩家租借直接放行
+        {
+            let base = cave_base + 0x60;
+            let mut c = Vec::with_capacity(16);
+            c.extend_from_slice(&[0x39, 0xEE]); // cmp esi, ebp (buyer == user?)
+            c.extend_from_slice(&[0x75, 0x05]); // jne .cpu
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loan_body_addr + 0xA8)?); // -> 0x7F03B7B (allowed)
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, loan_body_addr + 0x1C)?); // -> 0x7F03AEF (CPU orig)
+            cave[0x60..0x60 + c.len()].copy_from_slice(&c);
+        }
+
+        // 5) Cave+0x80: ComputeWillingness (0x7F00582) -> 玩家球队目标下家意愿强制 100
+        {
+            let base = cave_base + 0x80;
+            let mut c = Vec::with_capacity(32);
+            c.extend_from_slice(&[0x39, 0xC7]); // cmp edi, eax (to_team == user?)
+            c.extend_from_slice(&[0x75, 0x0A]); // jne .orig
+            c.extend_from_slice(&[0xB8, 0x64, 0x00, 0x00, 0x00]); // mov eax, 100
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, will_addr + 0xCE)?); // -> 0x7F00650 (epilogue)
+            // .orig:
+            c.extend_from_slice(&WILLING_ORIG);
+            c.push(0xE9);
+            c.extend_from_slice(&rel32(base + c.len() + 4, will_addr + 9)?); // -> 0x7F0058B
+            cave[0x80..0x80 + c.len()].copy_from_slice(&c);
+        }
+
+        // 先写入代码洞穴，再逐个写入入口跳转，确保多线程安全
+        p.make_rwx(cave_base, 0x100)?;
+        p.write_bytes(cave_base, &cave)?;
+
+        let make_jmp = |addr: usize, target: usize, len: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0x90u8; len];
+            buf[0] = 0xE9;
+            buf[1..5].copy_from_slice(&rel32(addr + 5, target)?);
+            Ok(buf)
+        };
+
+        let plan: Vec<(usize, Vec<u8>, Vec<u8>)> = vec![
+            (buy_addr, EVAL_BUY_ORIG.to_vec(), make_jmp(buy_addr, cave_base, 6)?),
+            (pre_addr, EVAL_PRE_ORIG.to_vec(), make_jmp(pre_addr, cave_base + 0x20, 6)?),
+            (loan_top_addr, EVAL_LOAN_TOP_ORIG.to_vec(), make_jmp(loan_top_addr, cave_base + 0x40, 11)?),
+            (loan_body_addr, EVAL_LOAN_BODY_ORIG.to_vec(), make_jmp(loan_body_addr, cave_base + 0x60, 8)?),
+            (will_addr, WILLING_ORIG.to_vec(), make_jmp(will_addr, cave_base + 0x80, 9)?),
+            (chal_addr, CANBUY_CHAL_ORIG.to_vec(), vec![0xEB, 0x0A]),
+            (blk_addr, CANBUY_BLK_ORIG.to_vec(), vec![0xEB, 0x09]),
+        ];
+
+        let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+        for (addr, orig, patch) in plan {
+            if let Err(e) = p.patch_code(addr, &patch) {
+                for (ra, ro) in applied.into_iter().rev() {
+                    let _ = p.patch_code(ra, &ro);
+                }
+                return Err(e);
+            }
+            applied.push((addr, orig));
+        }
+
+        self.transfer_unlock = Some(TransferUnlockState { cave_addr: cave_base, patches: applied });
+        self.unlock_transfers_enabled = true;
+        Ok("转会/签约无限制已开启！已绕过「不愿加盟 / 联赛级别过低 / 严格转会 / 一人一城 / 死敌 / 核心不卖 / 刚加盟 / 挑战限制 / 屏蔽谈判」等全部限制，任意低级联赛球队皆可接洽自由传奇与球星（仅对玩家球队生效，关闭可一键还原）".into())
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
@@ -1368,6 +1600,33 @@ const BUS_HOOK_SIG: &str =
 const BUS_HOOK_FALLBACK_RVA: usize = 0x1BB_9090;
 const BUS_HOOK_ORIG: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
 const BUS_CAVE_RVA: usize = 0x8C3_6780;
+
+// 生涯模式转会/自由球员签约限制解除 Hook (FC27.exe+0x8C36880..0x8C36940)
+const TRANSFER_CAVE_RVA: usize = 0x8C3_6880;
+const EVAL_BUY_SIG: &str = "FF 50 48 49 8B D6 44 8B E8 E8 3D 20 00 00 44 8B CD 88 44 24 20";
+const EVAL_BUY_FALLBACK_RVA: usize = 0x7F0_3C08;
+const EVAL_BUY_ORIG: [u8; 6] = [0x49, 0x8B, 0xD6, 0x44, 0x8B, 0xE8];
+
+const EVAL_PRE_SIG: &str = "FF 50 48 48 8B D3 44 8B F0 E8 C2 23 00 00 44 8B CE 88 44 24 20";
+const EVAL_PRE_FALLBACK_RVA: usize = 0x7F0_3883;
+const EVAL_PRE_ORIG: [u8; 6] = [0x48, 0x8B, 0xD3, 0x44, 0x8B, 0xF0];
+
+const EVAL_LOAN_TOP_SIG: &str = "FF 50 48 8B E8 3B 47 58 74 04 3B C6 75 35 49 8B 8E 98 00 00 00";
+const EVAL_LOAN_TOP_FALLBACK_RVA: usize = 0x7F0_3A61;
+const EVAL_LOAN_TOP_ORIG: [u8; 11] = [0x8B, 0xE8, 0x3B, 0x47, 0x58, 0x74, 0x04, 0x3B, 0xC6, 0x75, 0x35];
+
+const EVAL_LOAN_BODY_SIG: &str = "3B F5 75 18 49 8B 4E 48 48 8B 01 FF 50 08 8B 17 48 8B C8";
+const EVAL_LOAN_BODY_FALLBACK_RVA: usize = 0x7F0_3AD3;
+const EVAL_LOAN_BODY_ORIG: [u8; 8] = [0x3B, 0xF5, 0x75, 0x18, 0x49, 0x8B, 0x4E, 0x48];
+
+const WILLING_SIG: &str = "FF 50 48 49 8B 4E 08 41 8B D5 8B E8 4C 8B 01 41 FF 50 18";
+const WILLING_FALLBACK_RVA: usize = 0x7F0_0582;
+const WILLING_ORIG: [u8; 9] = [0x49, 0x8B, 0x4E, 0x08, 0x41, 0x8B, 0xD5, 0x8B, 0xE8];
+
+const CANBUY_CHAL_SIG: &str = "FF 50 10 84 C0 75 0A B8 12 00 00 00 E9 10 04 00 00";
+const CANBUY_CHAL_FALLBACK_RVA: usize = 0x7EF_77C5;
+const CANBUY_CHAL_ORIG: [u8; 2] = [0x75, 0x0A];
+const CANBUY_BLK_ORIG: [u8; 2] = [0x74, 0x09];
 
 // SubSys (*(mg+0xF88) + team*0x39F0) 换人限制 8 处核心计数偏移
 const SUB_COUNTER_OFFS: [usize; 8] = [
