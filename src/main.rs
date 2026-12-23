@@ -99,7 +99,7 @@ impl TrainerApp {
         let saved_edits = SavedEditsFile::load_from_disk();
         let pending_auto_reapply = saved_edits.auto_reapply && !saved_edits.players.is_empty();
         let mut init_log: Vec<SharedString> = vec![
-            "FC27 独立修改器 v0.3.10 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
+            "FC27 独立修改器 v0.3.11 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into(),
         ];
         if !saved_edits.players.is_empty() {
             init_log.push(

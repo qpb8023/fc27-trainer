@@ -1302,11 +1302,13 @@ fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
 }
 
 /// 自动识别人类操控球队：通过 UserManager (mg+0xFE8 -> active_users +0xA50..+0xA58)
-/// 实机遍历全部 24 个 User 槽位验证：
-///   - 槽位 0..21 (人类)：+0x864 (is_ai) == 0 且 +0x86C (controller_idx) >= 0
-///   - 槽位 22..23 (CPU)：+0x864 (is_ai) == 1 且 +0x86C == -2
-///   - +0x83C 为球队阵营 (0=主队, 1=客队)；注意 +0x840 会随控球状态在 0/2 间跳变，不可用于区分人机
-fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
+/// 实机多场主客场验证：
+///   - 人类 User：+0x864 (is_ai) == 0 且 +0x86C (controller_idx) >= 0；CPU User：+0x864 == 1 且 +0x86C == -2
+///   - 注意：+0x83C 是 is_human 标记 (人类恒为 1、CPU 恒为 0)，绝对不是主客队编号！
+///   - 真正的主客队阵营通过人类 User 当前操控的球员指针 *(User + 0x1710) (备选 +0x1E90)
+///     -> PlayerFatigue (+player_fatigue_off) -> PlayerData (+0x18) -> side (+0x0C: 0=主队, 1=客队) 精确读取，
+///     无论玩家在主队还是客队都 100% 准确不会反！
+fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
     match mode {
         "home" => return vec![0],
         "away" => return vec![1],
@@ -1329,9 +1331,38 @@ fn detect_target_teams(p: &GameProcess, mg: usize, _player_mgr: usize, _cfg: &St
                         }
                         let is_ai: i32 = p.read(u as usize + 0x864).unwrap_or(1);
                         let ctrl_idx: i32 = p.read(u as usize + 0x86C).unwrap_or(-2);
-                        let side: i32 = p.read(u as usize + 0x83C).unwrap_or(-1);
-                        if is_ai == 0 && ctrl_idx >= 0 && (side == 0 || side == 1) {
-                            let s = side as u32;
+                        if is_ai != 0 || ctrl_idx < 0 {
+                            continue;
+                        }
+                        // 从当前受控球员 (User + 0x1710 / 备选 +0x1E90) 的 PlayerData + 0x0C 读取精确主客队 (0/1)
+                        let mut side_opt: Option<u32> = None;
+                        for pl_off in [0x1710usize, 0x1E90usize] {
+                            let pl = p.read::<u64>(u as usize + pl_off).unwrap_or(0);
+                            if !is_valid_ptr(pl) {
+                                continue;
+                            }
+                            let fat = p.read::<u64>(pl as usize + cfg.player_fatigue_off as usize).unwrap_or(0);
+                            if !is_valid_ptr(fat) {
+                                continue;
+                            }
+                            let pd = p.read::<u64>(fat as usize + 0x18).unwrap_or(0);
+                            if !is_valid_ptr(pd) {
+                                continue;
+                            }
+                            let side: i32 = p.read(pd as usize + 0x0C).unwrap_or(-1);
+                            if side == 0 || side == 1 {
+                                side_opt = Some(side as u32);
+                                break;
+                            }
+                        }
+                        // 若过场/开球前受控球员指针暂为空，回退到 User + 0x1704 (0=主队, 1=客队)
+                        if side_opt.is_none() {
+                            let s: i32 = p.read(u as usize + 0x1704).unwrap_or(-1);
+                            if s == 0 || s == 1 {
+                                side_opt = Some(s as u32);
+                            }
+                        }
+                        if let Some(s) = side_opt {
                             if !human.contains(&s) {
                                 human.push(s);
                             }
