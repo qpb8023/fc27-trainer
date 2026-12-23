@@ -145,7 +145,14 @@ impl TdbTable {
 
     pub fn get_str_local(buf: &[u8], pool: &[u8], rec_size: usize, row: usize, f: &TdbField) -> String {
         if f.col_type != 0 && !pool.is_empty() {
-            let off = Self::get_int_local(buf, rec_size, row, f) as u32;
+            // Huffman 压缩字符串字段 (col_type=13) 的 bit_depth 是最大字符串位宽(如 608)，
+            // 记录行内实际存放的是位于 byte_off = bit_offset >> 3 处的 u32 池偏移量
+            let byte_off = (f.bit_offset >> 3) as usize;
+            let base = row * rec_size + byte_off;
+            if base + 4 > buf.len() {
+                return String::new();
+            }
+            let off = u32::from_le_bytes(buf[base..base + 4].try_into().unwrap());
             return decode_huffman_string(pool, off as usize);
         }
         let byte_off = (f.bit_offset >> 3) as usize;
