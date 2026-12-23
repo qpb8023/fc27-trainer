@@ -316,10 +316,11 @@ pub fn upgrade_live_coach_market_5star(p: &GameProcess) -> Option<usize> {
 }
 
 /// 生涯模式实时 C++ 管理器句柄 (通过 ServiceLocator key=0x1DE076A5 -> hub = *(svc+0x18) 定位)
-/// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
+/// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、比赛经验值(MatchActiveXp)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
 struct CareerLiveManagers {
     fitness_mgr: Option<usize>,    // hub[0x2D] (arr @ +0x5B8)
     form_mgr: Option<usize>,       // hub[0x50] (arr @ +0xA18)
+    growth_mgr: Option<usize>,     // hub[0x51] (arr @ +0xA38) — PlayerGrowthManager (mMatchActiveXp @ +0x658)
     morale_mgr: Option<usize>,     // hub[0x53] (arr @ +0xA78)
     suspension_mgr: Option<usize>, // hub[0x72] (arr @ +0xE58)
 }
@@ -356,6 +357,7 @@ impl CareerLiveManagers {
         Some(Self {
             fitness_mgr: Self::get_mgr(p, hub, 0x2D),
             form_mgr: Self::get_mgr(p, hub, 0x50),
+            growth_mgr: Self::get_mgr(p, hub, 0x51),
             morale_mgr: Self::get_mgr(p, hub, 0x53),
             suspension_mgr: Self::get_mgr(p, hub, 0x72),
         })
@@ -544,9 +546,9 @@ impl CareerLiveManagers {
         DomRefreshState::ArmedPendingUi
     }
 
-    /// 写入单个或全部球员的实时生涯状态(Form)、士气(Morale)、体能/伤病(Fitness)和黄牌/停赛(Suspension)
+    /// 写入单个或全部球员的实时生涯状态(Form)、比赛经验值(MatchActiveXp)、士气(Morale)、体能/伤病(Fitness)和黄牌/停赛(Suspension)
     /// 并触发 DynamicOverallManager 重算动态总评箭头与各项能力加成
-    /// 返回 (form_updated, morale_updated, fitness_updated, susp_cleared, dom_refresh_state)
+    /// 返回 (form_updated, morale_updated, xp_updated, fitness_updated, susp_cleared, dom_refresh_state)
     fn apply_form_morale_heal(
         &self,
         p: &GameProcess,
@@ -555,26 +557,29 @@ impl CareerLiveManagers {
         squad_pids: &HashSet<u32>,
         form_0_to_5: Option<i32>,
         heal_and_clear: bool,
-    ) -> (usize, usize, usize, usize, DomRefreshState) {
+    ) -> (usize, usize, usize, usize, usize, DomRefreshState) {
         let mut form_cnt = 0usize;
         let mut morale_cnt = 0usize;
+        let mut xp_cnt = 0usize;
         let mut fit_cnt = 0usize;
         let mut susp_cnt = 0usize;
 
         if let Some(level) = form_0_to_5 {
-            // 实测 FC27 DynamicOverallManager 查找表:
+            // 实测 FC27 DynamicOverallManager & PlayerGrowthManager 查找表:
             //   Form tier 为 1..5 (1=-3, 2=-2, 3=0, 4=+1..+15, 5=+2..+18 火热!)
             //   Morale 5种性格的 Tier 4 (Very Happy, +1..+7 最高加成) 区间分别为 [85,105)/[85,105)/[80,100)/[85,100)/[80,95)
-            //   写入 100 会导致性格 2/3/4 溢出到 Tier 5 (Complacent 自满, 低潜差球员加成降为 +0)!
             //   写入 92 精准命中全部 5 种性格的 Tier 4 (Very Happy 最高能力加成)!
-            let (form_score, form_tier, rating, morale_score): (i32, u8, f32, i32) = match level.clamp(0, 5) {
-                0 => (20, 1, 4.5, 10),
-                1 => (40, 2, 5.2, 30),
-                2 => (52, 3, 6.0, 52),
-                3 => (60, 3, 6.5, 65),
-                4 => (72, 4, 7.8, 75),
-                _ => (100, 5, 9.5, 92),
-            };
+            //   MatchActiveXp (比赛经验值, pgm+0x3D0 阈值: <=75极差, <=110差, <=170一般, <=220良好, >220极佳!)
+            //   5场滑动均值写入 300 (>220) 即可精准拉满最高档「极佳」!
+            let (form_score, form_tier, rating, morale_score, match_xp): (i32, u8, f32, i32, i32) =
+                match level.clamp(0, 5) {
+                    0 => (20, 1, 4.5, 10, 30),
+                    1 => (40, 2, 5.2, 30, 90),
+                    2 => (52, 3, 6.0, 52, 140),
+                    3 => (60, 3, 6.5, 65, 140),
+                    4 => (72, 4, 7.8, 75, 195),
+                    _ => (100, 5, 9.5, 92, 300),
+                };
 
             // 1. PlayerFormManager: *(PFM + 0x1C0) -> node { teamid, beg @ +0x08, end @ +0x10 }, stride 0x78
             if let Some(pfm) = self.form_mgr {
@@ -629,6 +634,33 @@ impl CareerLiveManagers {
                         let _ = p.write::<f32>(addr + 0x38, morale_score as f32);
                         if ok {
                             morale_cnt += 1;
+                        }
+                    }
+                }
+            }
+
+            // 2b. PlayerGrowthManager (hub[0x51]): PGM + 0x658 = beg, +0x660 = end, stride 0xAC
+            //     entry+0x00 = player_id, entry+0x94..+0xA7 = mMatchActiveXp[5] (5 场滑动比赛经验值)
+            if let Some(pgm) = self.growth_mgr {
+                let beg = p.read::<u64>(pgm + 0x658).unwrap_or(0);
+                let end = p.read::<u64>(pgm + 0x660).unwrap_or(0);
+                if is_valid_ptr(beg) && end > beg && (end - beg) % 0xAC == 0 && (end - beg) <= 300 * 0xAC {
+                    let n = ((end - beg) as usize) / 0xAC;
+                    for i in 0..n {
+                        let addr = beg as usize + i * 0xAC;
+                        let pid = p.read::<i32>(addr).unwrap_or(-1);
+                        if pid <= 0 {
+                            continue;
+                        }
+                        if target_pid.is_some_and(|want| want != pid as u32) {
+                            continue;
+                        }
+                        let mut ok = true;
+                        for k in 0..5usize {
+                            ok &= p.write::<i32>(addr + 0x94 + k * 4, match_xp).is_ok();
+                        }
+                        if ok {
+                            xp_cnt += 1;
                         }
                     }
                 }
@@ -701,7 +733,7 @@ impl CareerLiveManagers {
             DomRefreshState::NotTriggered
         };
 
-        (form_cnt, morale_cnt, fit_cnt, susp_cnt, dom_state)
+        (form_cnt, morale_cnt, xp_cnt, fit_cnt, susp_cnt, dom_state)
     }
 }
 
@@ -1819,7 +1851,7 @@ impl PlayerCatalog {
         if patch.form.is_some() || patch.heal_and_clear_cards {
             if let Some(cm) = CareerLiveManagers::resolve(p) {
                 let empty_set = HashSet::new();
-                let (fc, mc, fitc, sc, dom_st) = cm.apply_form_morale_heal(
+                let (fc, mc, xpc, fitc, sc, dom_st) = cm.apply_form_morale_heal(
                     p,
                     Some(player_id),
                     None,
@@ -1827,13 +1859,15 @@ impl PlayerCatalog {
                     patch.form,
                     patch.heal_and_clear_cards,
                 );
-                if fc > 0 || mc > 0 || fitc > 0 || sc > 0 {
+                if fc > 0 || mc > 0 || xpc > 0 || fitc > 0 || sc > 0 {
                     let dom_note = match dom_st {
                         DomRefreshState::RefreshedNow => "/动态箭头能力已重算",
                         DomRefreshState::ArmedPendingUi => "/切阵容页自动重算绿箭头与能力",
                         DomRefreshState::NotTriggered => "",
                     };
-                    changes.push(format!("生涯实时同步(状态:{fc}/士气:{mc}/体能伤病:{fitc}/停赛:{sc}{dom_note})"));
+                    changes.push(format!(
+                        "生涯实时同步(状态:{fc}/士气:{mc}/比赛经验值:{xpc}/体能伤病:{fitc}/停赛:{sc}{dom_note})"
+                    ));
                 }
             }
         }
@@ -1983,7 +2017,7 @@ impl PlayerCatalog {
             if batch.team_max_form_and_heal {
                 if let Some(cm) = CareerLiveManagers::resolve(p) {
                     let squad_pids: HashSet<u32> = indices.iter().map(|&i| self.players[i].player_id).collect();
-                    let (fc, mc, fitc, sc, dom_st) =
+                    let (fc, mc, xpc, fitc, sc, dom_st) =
                         cm.apply_form_morale_heal(p, None, Some(team_id), &squad_pids, Some(5), true);
                     let dom_note = match dom_st {
                         DomRefreshState::RefreshedNow => " | 动态总评绿箭头与能力加成已实时重算!",
@@ -1991,7 +2025,7 @@ impl PlayerCatalog {
                         DomRefreshState::NotTriggered => " | (切一下阵容页即刷新)",
                     };
                     live_note = format!(
-                        " | 生涯实时状态火热={fc}人, 士气极佳={mc}人, 满体能治愈={fitc}人, 清牌={sc}条{dom_note}"
+                        " | 生涯实时状态火热={fc}人, 士气极佳={mc}人, 比赛经验值极佳={xpc}人, 满体能治愈={fitc}人, 清牌={sc}条{dom_note}"
                     );
                 } else {
                     live_note = " | ⚠️ 未检测到实时生涯管理器(请确认已进入生涯模式主界面)".into();
