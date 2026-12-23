@@ -243,18 +243,21 @@ impl Trainer {
         if p.read_bytes(buy_addr, &mut cur_buy).is_ok() && cur_buy[0] == 0xE9 {
             let rel = i32::from_le_bytes(cur_buy[1..5].try_into().unwrap());
             if (buy_addr as i64 + 5 + rel as i64) as usize == xfer_cave {
-                self.transfer_unlock = Some(TransferUnlockState {
-                    cave_addr: xfer_cave,
-                    patches: vec![
-                        (buy_addr, EVAL_BUY_ORIG.to_vec()),
-                        (p.module_base + EVAL_PRE_FALLBACK_RVA, EVAL_PRE_ORIG.to_vec()),
-                        (p.module_base + EVAL_LOAN_TOP_FALLBACK_RVA, EVAL_LOAN_TOP_ORIG.to_vec()),
-                        (p.module_base + EVAL_LOAN_BODY_FALLBACK_RVA, EVAL_LOAN_BODY_ORIG.to_vec()),
-                        (p.module_base + WILLING_FALLBACK_RVA, WILLING_ORIG.to_vec()),
-                        (p.module_base + CANBUY_CHAL_FALLBACK_RVA, CANBUY_CHAL_ORIG.to_vec()),
-                        (p.module_base + CANBUY_CHAL_FALLBACK_RVA + 0x1E, CANBUY_BLK_ORIG.to_vec()),
-                    ],
-                });
+                let mut patches = vec![
+                    (buy_addr, EVAL_BUY_ORIG.to_vec()),
+                    (p.module_base + EVAL_PRE_FALLBACK_RVA, EVAL_PRE_ORIG.to_vec()),
+                    (p.module_base + EVAL_LOAN_TOP_FALLBACK_RVA, EVAL_LOAN_TOP_ORIG.to_vec()),
+                    (p.module_base + EVAL_LOAN_BODY_FALLBACK_RVA, EVAL_LOAN_BODY_ORIG.to_vec()),
+                    (p.module_base + WILLING_FALLBACK_RVA, WILLING_ORIG.to_vec()),
+                    (p.module_base + CANBUY_CHAL_FALLBACK_RVA, CANBUY_CHAL_ORIG.to_vec()),
+                    (p.module_base + CANBUY_CHAL_FALLBACK_RVA + 0x1E, CANBUY_BLK_ORIG.to_vec()),
+                ];
+                let lob_addr = p.module_base + LOB_INTEREST_FALLBACK_RVA;
+                let mut cur_lob = [0u8; 10];
+                if p.read_bytes(lob_addr, &mut cur_lob).is_ok() && cur_lob == LOB_INTEREST_PATCH {
+                    patches.push((lob_addr, LOB_INTEREST_ORIG.to_vec()));
+                }
+                self.transfer_unlock = Some(TransferUnlockState { cave_addr: xfer_cave, patches });
                 self.unlock_transfers_enabled = true;
             }
         }
@@ -1224,6 +1227,8 @@ impl Trainer {
     //      - EvaluateCanLoan (0x7F03A61 & 0x7F03AD3): 覆盖租借限制 (保留自由球员不可租借校验)
     //      - ComputeWillingness (0x7F00582): 玩家执教球队作为目标下家时球员加盟意愿强制 100%
     //      - CanBuyPlayer (0x7EF77C5 & 0x7EF77E3): 绕过生涯挑战限制与谈判屏蔽冷却
+    //      - LOBEvaluator::Evaluate (0x7EF8BB8): 玩家执教球队作为买方时球员兴趣强制覆盖为 1000 (极高 / VeryHigh)，
+    //        彻底消除转会中心「球员兴趣：极低」、竞争报价优先级最高且谈判 1~2 天即回复
     // ============================================================
     pub fn set_unlock_transfers(&mut self, on: bool) -> Result<String> {
         let p = self.proc()?;
@@ -1239,9 +1244,19 @@ impl Trainer {
             return Ok("已关闭转会/签约无限制并完全恢复游戏默认规则".into());
         }
 
-        if self.transfer_unlock.is_some() {
+        if let Some(ref mut st) = self.transfer_unlock {
+            // 兼容从旧版热升级：若旧版 Hook 已开启但尚未写入 LOBEvaluator 兴趣补丁，自动补齐
+            let lob_addr = p
+                .aob_scan(LOB_INTEREST_SIG)
+                .map(|h| h + 8)
+                .unwrap_or(p.module_base + LOB_INTEREST_FALLBACK_RVA);
+            let mut cur_lob = [0u8; 10];
+            if p.read_bytes(lob_addr, &mut cur_lob).is_ok() && cur_lob == LOB_INTEREST_ORIG {
+                p.patch_code(lob_addr, &LOB_INTEREST_PATCH)?;
+                st.patches.push((lob_addr, LOB_INTEREST_ORIG.to_vec()));
+            }
             self.unlock_transfers_enabled = true;
-            return Ok("转会/签约无限制已处于开启状态".into());
+            return Ok("转会/签约无限制 + 球员兴趣极高已处于开启状态".into());
         }
 
         let cave_base = p.module_base + TRANSFER_CAVE_RVA;
@@ -1269,6 +1284,10 @@ impl Trainer {
             .map(|h| h + 5)
             .unwrap_or(p.module_base + CANBUY_CHAL_FALLBACK_RVA);
         let blk_addr = chal_addr + 0x1E;
+        let lob_addr = p
+            .aob_scan(LOB_INTEREST_SIG)
+            .map(|h| h + 8)
+            .unwrap_or(p.module_base + LOB_INTEREST_FALLBACK_RVA);
 
         // 校验原始字节，避免版本不匹配误改
         let check_orig = |addr: usize, expected: &[u8], name: &str| -> Result<()> {
@@ -1286,6 +1305,7 @@ impl Trainer {
         check_orig(will_addr, &WILLING_ORIG, "ComputeWillingness")?;
         check_orig(chal_addr, &CANBUY_CHAL_ORIG, "CanBuy.Challenge")?;
         check_orig(blk_addr, &CANBUY_BLK_ORIG, "CanBuy.TransferBlock")?;
+        check_orig(lob_addr, &LOB_INTEREST_ORIG, "LOBEvaluator.PlayerInterest")?;
 
         let rel32 = |from_end: usize, target: usize| -> Result<[u8; 4]> {
             let d = target as i64 - from_end as i64;
@@ -1394,6 +1414,7 @@ impl Trainer {
             (will_addr, WILLING_ORIG.to_vec(), make_jmp(will_addr, cave_base + 0x80, 9)?),
             (chal_addr, CANBUY_CHAL_ORIG.to_vec(), vec![0xEB, 0x0A]),
             (blk_addr, CANBUY_BLK_ORIG.to_vec(), vec![0xEB, 0x09]),
+            (lob_addr, LOB_INTEREST_ORIG.to_vec(), LOB_INTEREST_PATCH.to_vec()),
         ];
 
         let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
@@ -1409,7 +1430,7 @@ impl Trainer {
 
         self.transfer_unlock = Some(TransferUnlockState { cave_addr: cave_base, patches: applied });
         self.unlock_transfers_enabled = true;
-        Ok("转会/签约无限制已开启！已绕过「不愿加盟 / 联赛级别过低 / 严格转会 / 一人一城 / 死敌 / 核心不卖 / 刚加盟 / 挑战限制 / 屏蔽谈判」等全部限制，任意低级联赛球队皆可接洽自由传奇与球星（仅对玩家球队生效，关闭可一键还原）".into())
+        Ok("转会/签约无限制 + 球员兴趣极高已开启！已绕过「不愿加盟 / 联赛级别过低 / 严格转会 / 一人一城 / 死敌 / 核心不卖 / 刚加盟 / 挑战限制 / 屏蔽谈判」等全部限制，且全球员对我方俱乐部兴趣强制拉满为「极高」(仅对玩家球队生效，重进转会中心即可刷新显示，关闭可一键还原)".into())
     }
 
     // ============================================================
@@ -2137,6 +2158,12 @@ const CANBUY_CHAL_SIG: &str = "FF 50 10 84 C0 75 0A B8 12 00 00 00 E9 10 04 00 0
 const CANBUY_CHAL_FALLBACK_RVA: usize = 0x7EF_77C5;
 const CANBUY_CHAL_ORIG: [u8; 2] = [0x75, 0x0A];
 const CANBUY_BLK_ORIG: [u8; 2] = [0x74, 0x09];
+
+// LOBEvaluator::Evaluate (0x7EF8BB8): 仅当买方 == 玩家球队时覆盖 breakdown+0x58 = 1000 (>=800 极高兴趣)
+const LOB_INTEREST_SIG: &str = "8B 48 04 39 4E 08 75 40 48 63 0E 45 8B 85 90 29 00 00";
+const LOB_INTEREST_FALLBACK_RVA: usize = 0x7EF_8BB8;
+const LOB_INTEREST_ORIG: [u8; 10] = [0x48, 0x63, 0x0E, 0x45, 0x8B, 0x85, 0x90, 0x29, 0x00, 0x00];
+const LOB_INTEREST_PATCH: [u8; 10] = [0x41, 0xC7, 0x46, 0x58, 0xE8, 0x03, 0x00, 0x00, 0xEB, 0x36];
 
 // 生涯模式球队人数上限扩充 (52 -> 200) + GetTeamPlayerAt 防越界 Hook (FC27.exe+0x8C36980..0x8C369D0)
 const SQUAD_CAP_CAVE_RVA: usize = 0x8C3_6980;
