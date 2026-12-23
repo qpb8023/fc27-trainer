@@ -1,0 +1,1219 @@
+//! 修改器核心引擎 (全部基于 FC27.exe v27.0.9383086 静态逆向验证)
+//! - 冻结 / 解冻比赛时间 (MatchClock::Update 补丁)
+//! - 比赛时间流速倍率 (MatchClock+0x70)
+//! - 自定义跳转到任意比赛分钟 (MatchClock+0x24/+0x28/+0x4C)
+//! - 一键结束当前半场 (MatchRules+0x16C4 = 0x10)
+//! - 实时比分读写 (MatchRules+0xBD8 -> +0xF68 -> +0x38FE0 -> +team*0x238F8+0x22D74)
+//! - 我方无限体力 / 对手全员零体力 / 全局疲劳消耗倍率 (MatchRules+0x2D28/+0x2D2C)
+//! - 裁判无规则模式：无犯规 / 无越位 / 无红黄牌 / 无伤病 (MatchRules+0x1818..+0x181E)
+//! - 比赛内我方全员 99 全属性 / 5★ 花式 / 实时 PlayStyles+ (PlayerFatigue+0x18 -> 0x488 球员数据块)
+//! - 比赛内全局属性加成 (MatchRules+0x2CA0, 34 项属性)
+//! - 全局快捷键 F1~F6 (Win32 GetAsyncKeyState + 提示音)
+
+use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
+use crate::process::GameProcess;
+use crate::tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog};
+use anyhow::{anyhow, bail, Result};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct MatchInfo {
+    pub in_match: bool,
+    pub half: u32,
+    pub display_seconds: f32,
+    pub clock_speed: f32,
+    pub home_score: i32,
+    pub away_score: i32,
+    pub human_teams: Vec<u32>,
+    pub our_players: usize,
+    pub opp_players: usize,
+}
+
+impl MatchInfo {
+    pub fn format_summary(&self) -> String {
+        if !self.in_match {
+            return "未在比赛中 (等待开球)".into();
+        }
+        let mins = (self.display_seconds / 60.0).floor() as u32;
+        let secs = (self.display_seconds % 60.0).floor() as u32;
+        let half_name = match self.half {
+            0 => "上半场",
+            1 => "下半场",
+            2 => "加时上",
+            3 => "加时下",
+            4 => "点球",
+            _ => "比赛中",
+        };
+        let team_desc = match self.human_teams.as_slice() {
+            [0] => "我方=主队",
+            [1] => "我方=客队",
+            [0, 1] => "双方人类",
+            _ => "未识别我方",
+        };
+        format!(
+            "{half_name} {mins:02}:{secs:02} ({:.2}x) | 比分 {}:{} | {team_desc} (我方{}人 / 对手{}人)",
+            self.clock_speed, self.home_score, self.away_score, self.our_players, self.opp_players
+        )
+    }
+}
+
+struct TimerPatch {
+    addr: usize,
+    original: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CameraStadiumInfo {
+    pub camera_name: String,
+    pub transition_speed: f32,
+    pub lookat_active: bool,
+    pub lookat_pos: [f32; 3],
+    pub stadium_id: i32,
+    pub half_length_min: i32,
+    pub cpu_difficulty: i32,
+}
+
+#[derive(Clone)]
+struct RulesBackup {
+    addr: usize,
+    bytes: [u8; 7], // +0x1818..=+0x181E
+}
+
+pub struct Trainer {
+    pub cfg: Config,
+    pub proc: Option<Arc<GameProcess>>,
+    pub gameplay_ptr_addr: usize,
+    timer_patch: Option<TimerPatch>,
+    our_stamina_flag: Arc<AtomicBool>,
+    opp_drain_flag: Arc<AtomicBool>,
+    team_mode: Arc<Mutex<String>>,
+    worker_stop: Arc<AtomicBool>,
+    worker_thread: Option<JoinHandle<()>>,
+    // 裁判无规则模式备份
+    rules_backup: Option<RulesBackup>,
+    // 我方全员 99 属性备份: pdata_addr -> 原始 34 项 i32
+    attr_backup: HashMap<usize, [i32; 34]>,
+    // 我方全员 5★ 花式备份: (pdata_addr, sync_addr) -> orig
+    skill_backup: Vec<(usize, Option<usize>, i32)>,
+    // Cat 1 进阶玩法状态追踪
+    pub no_kick_error: bool,
+    pub force_shot_side: i32, // 0=关, 1=左角, 2=右角
+    pub no_cpu_gk_rush: bool,
+    pub penalty_overlay: bool,
+    pub disable_home_goal: bool,
+    pub disable_away_goal: bool,
+    pub golden_home: bool,
+    pub golden_away: bool,
+    pub home_goal_val: i32,
+    pub away_goal_val: i32,
+}
+
+impl Trainer {
+    pub fn new(cfg: Config) -> Self {
+        let mode = cfg.stamina.team_mode.clone();
+        Self {
+            cfg,
+            proc: None,
+            gameplay_ptr_addr: 0,
+            timer_patch: None,
+            our_stamina_flag: Arc::new(AtomicBool::new(false)),
+            opp_drain_flag: Arc::new(AtomicBool::new(false)),
+            team_mode: Arc::new(Mutex::new(mode)),
+            worker_stop: Arc::new(AtomicBool::new(false)),
+            worker_thread: None,
+            rules_backup: None,
+            attr_backup: HashMap::new(),
+            skill_backup: Vec::new(),
+            no_kick_error: false,
+            force_shot_side: 0,
+            no_cpu_gk_rush: false,
+            penalty_overlay: false,
+            disable_home_goal: false,
+            disable_away_goal: false,
+            golden_home: false,
+            golden_away: false,
+            home_goal_val: 1,
+            away_goal_val: 1,
+        }
+    }
+
+    pub fn attach(&mut self) -> Result<String> {
+        self.detach();
+        let p = GameProcess::attach(&self.cfg.process_name, &self.cfg.module_name)?;
+        let gp_addr = resolve_gameplay_ptr(&p, &self.cfg);
+        self.gameplay_ptr_addr = gp_addr;
+        let msg = format!(
+            "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}",
+            self.cfg.process_name,
+            p.pid,
+            p.module_base,
+            gp_addr.saturating_sub(p.module_base)
+        );
+        self.proc = Some(Arc::new(p));
+        Ok(msg)
+    }
+
+    pub fn detach(&mut self) {
+        let _ = self.set_timer_frozen(false);
+        let _ = self.set_no_rules(false);
+        let _ = self.set_our_team_99(false);
+        let _ = self.set_our_team_5star_skills(false);
+        let _ = self.set_disable_kick_error(false);
+        let _ = self.set_force_shot_side(0);
+        let _ = self.set_disable_cpu_gk_rush(false);
+        let _ = self.set_penalty_overlay(false);
+        let _ = self.set_disabled_goals(false, false);
+        let _ = self.set_golden_goal(false, false);
+        let _ = self.set_goal_value(1, 1);
+        let _ = self.set_camera_lookat(None);
+        self.our_stamina_flag.store(false, Ordering::Relaxed);
+        self.opp_drain_flag.store(false, Ordering::Relaxed);
+        self.stop_worker();
+        self.proc = None;
+        self.gameplay_ptr_addr = 0;
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.proc.as_ref().is_some_and(|p| p.is_alive())
+    }
+
+    pub fn team_mode(&self) -> String {
+        self.team_mode.lock().clone()
+    }
+
+    pub fn set_team_mode(&mut self, mode: &str) {
+        *self.team_mode.lock() = mode.to_string();
+    }
+
+    fn proc(&self) -> Result<Arc<GameProcess>> {
+        match &self.proc {
+            Some(p) => Ok(p.clone()),
+            None => bail!("尚未连接游戏进程"),
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Result<()> {
+        if self.worker_thread.is_some() {
+            return Ok(());
+        }
+        let p = self.proc()?;
+        let gp_addr = self.gameplay_ptr_addr;
+        if gp_addr == 0 {
+            bail!("未定位到 g_Gameplay 指针");
+        }
+        let scfg = self.cfg.stamina.clone();
+        let mode = self.team_mode.clone();
+        let our_flag = self.our_stamina_flag.clone();
+        let opp_flag = self.opp_drain_flag.clone();
+        let stop = self.worker_stop.clone();
+        stop.store(false, Ordering::Relaxed);
+        self.worker_thread = Some(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let our = our_flag.load(Ordering::Relaxed);
+                let opp = opp_flag.load(Ordering::Relaxed);
+                if our || opp {
+                    let m = mode.lock().clone();
+                    let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp);
+                }
+                std::thread::sleep(Duration::from_millis(scfg.interval_ms));
+            }
+        }));
+        Ok(())
+    }
+
+    fn stop_worker(&mut self) {
+        self.worker_stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.worker_thread.take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn read_match_info(&self) -> Option<MatchInfo> {
+        let p = self.proc.as_ref()?;
+        read_match_info_raw(p, self.gameplay_ptr_addr, &self.cfg.stamina, &self.team_mode.lock())
+    }
+
+    // ============================================================
+    // 1. 冻结 / 解冻比赛时间
+    // ============================================================
+    pub fn timer_frozen(&self) -> bool {
+        self.timer_patch.is_some()
+    }
+
+    pub fn set_timer_frozen(&mut self, freeze: bool) -> Result<()> {
+        if freeze == self.timer_frozen() {
+            return Ok(());
+        }
+        if freeze {
+            let p = self.proc()?;
+            let c = &self.cfg.freeze_timer;
+            let patch = parse_hex_bytes(&c.patch_bytes)?;
+            let addr = (p.aob_scan(&c.signature)? as i64 + c.offset) as usize;
+            let mut original = vec![0u8; patch.len()];
+            p.read_bytes(addr, &mut original)?;
+            p.patch_code(addr, &patch)?;
+            self.timer_patch = Some(TimerPatch { addr, original });
+        } else if let Some(tp) = self.timer_patch.take() {
+            if let Some(p) = &self.proc {
+                p.patch_code(tp.addr, &tp.original)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ============================================================
+    // 2. 比赛时间流速倍率 (MatchClock + 0x70)
+    // ============================================================
+    pub fn set_clock_speed(&self, mult: f32) -> Result<String> {
+        let p = self.proc()?;
+        let clock = get_match_clock(&p, self.gameplay_ptr_addr)?;
+        p.write::<f32>(clock + 0x70, mult.clamp(0.0, 20.0))?;
+        Ok(format!("比赛时间流速已设为 {mult:.2}x"))
+    }
+
+    // ============================================================
+    // 3. 跳转到指定比赛分钟 (MatchClock::SetMinute 逆公式)
+    // ============================================================
+    pub fn jump_to_minute(&self, target_min: u32) -> Result<String> {
+        let p = self.proc()?;
+        let clock = get_match_clock(&p, self.gameplay_ptr_addr)?;
+        let (half, base_min): (u32, f32) = if target_min <= 45 {
+            (0, 0.0)
+        } else if target_min <= 90 {
+            (1, 45.0)
+        } else if target_min <= 105 {
+            (2, 90.0)
+        } else {
+            (3, 105.0)
+        };
+        let scale: f32 = p.read(clock + 0x3C)?;
+        if scale <= 0.0001 {
+            bail!("MatchClock 倍率异常，请确认正在比赛中");
+        }
+        // MatchClock::GetElapsed: display_sec = prev_sec + (raw / 60.0) * scale
+        let raw = ((target_min as f32 - base_min) * 60.0) * 60.0 / scale;
+        p.write::<u32>(clock + 0x4C, half)?;
+        p.write::<f32>(clock + 0x24, raw.max(0.0))?;
+        p.write::<f32>(clock + 0x28, raw.max(0.0))?;
+        Ok(format!("已将比赛时间跳转至 {target_min}:00"))
+    }
+
+    // ============================================================
+    // 4. 一键结束当前半场 (lxTriggerHalfEndRuleChecker: Rules+0x16C4 = 0x10)
+    // ============================================================
+    pub fn trigger_half_end(&self) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        p.write::<u32>(rules + 0x16C4, 0x10)?;
+        Ok("已触发结束当前半场".into())
+    }
+
+    // ============================================================
+    // 5. 实时比分修改 (0x119C540: score_tbl + team*0x238F8 + 0x22D74)
+    // ============================================================
+    pub fn adjust_score(&self, team: u32, delta: i32) -> Result<String> {
+        if team > 1 {
+            bail!("team 只能是 0(主队) 或 1(客队)");
+        }
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        let score_tbl = get_score_table(&p, rules)?;
+        let slot = score_tbl + team as usize * 0x238F8 + 0x22D74;
+        let cur: i32 = p.read(slot)?;
+        let next = (cur + delta).max(0);
+        p.write::<i32>(slot, next)?;
+        let side = if team == 0 { "主队" } else { "客队" };
+        Ok(format!("{side}常规进球数已修改: {cur} → {next}"))
+    }
+
+    // ============================================================
+    // 6. 我方无限体力 & 对手全员空体力 & 疲劳消耗倍率
+    // ============================================================
+    pub fn infinite_stamina(&self) -> bool {
+        self.our_stamina_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_infinite_stamina(&mut self, on: bool) -> Result<()> {
+        if on {
+            self.proc()?;
+            self.our_stamina_flag.store(true, Ordering::Relaxed);
+            self.ensure_worker()?;
+        } else {
+            self.our_stamina_flag.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn opp_zero_stamina(&self) -> bool {
+        self.opp_drain_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_opp_zero_stamina(&mut self, on: bool) -> Result<()> {
+        if on {
+            self.proc()?;
+            self.opp_drain_flag.store(true, Ordering::Relaxed);
+            self.ensure_worker()?;
+        } else {
+            self.opp_drain_flag.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn set_fatigue_multiplier(&self, mult: f32) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        let m = mult.clamp(0.0, 10.0);
+        p.write::<f32>(rules + 0x2D28, m)?;
+        p.write::<f32>(rules + 0x2D2C, m)?;
+        Ok(format!("全局体力消耗倍率已设为 {m:.2}x"))
+    }
+
+    // ============================================================
+    // 7. 裁判无规则模式：无犯规 / 无伤病 / 无红黄牌 / 无越位
+    //    (lxSetRulesFoulOptionsOnTheFly: MatchRules + 0x1818..+0x181E)
+    // ============================================================
+    pub fn no_rules_enabled(&self) -> bool {
+        self.rules_backup.is_some()
+    }
+
+    pub fn set_no_rules(&mut self, on: bool) -> Result<String> {
+        if on == self.no_rules_enabled() {
+            return Ok(if on { "无规则模式已开启" } else { "裁判规则已恢复" }.into());
+        }
+        if on {
+            let p = self.proc()?;
+            let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+            let mut orig = [0u8; 7];
+            p.read_bytes(rules + 0x1818, &mut orig)?;
+            // +0x1818 Fouls=0, +0x1819 Injuries=0, +0x181A Bookings=0, +0x181B Offsides=0, +0x181E Disable=1
+            let mut patched = orig;
+            patched[0] = 0; // +0x1818
+            patched[1] = 0; // +0x1819
+            patched[2] = 0; // +0x181A
+            patched[3] = 0; // +0x181B
+            patched[6] = 1; // +0x181E
+            p.write_bytes(rules + 0x1818, &patched)?;
+            self.rules_backup = Some(RulesBackup { addr: rules + 0x1818, bytes: orig });
+            Ok("已开启无规则模式 (无犯规 / 无越位 / 无红黄牌 / 无伤病)".into())
+        } else if let Some(bk) = self.rules_backup.take() {
+            if let Some(p) = &self.proc {
+                let _ = p.write_bytes(bk.addr, &bk.bytes);
+            }
+            Ok("已恢复正常裁判规则与伤病".into())
+        } else {
+            Ok("裁判规则正常".into())
+        }
+    }
+
+    // ============================================================
+    // 8. 比赛内我方全员 99 全属性 (PlayerFatigue+0x18 -> +0xF4, 34 项)
+    // ============================================================
+    pub fn our_team_99(&self) -> bool {
+        !self.attr_backup.is_empty()
+    }
+
+    pub fn set_our_team_99(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            let mut restored = 0usize;
+            for (pdata, orig) in self.attr_backup.drain() {
+                for (i, &v) in orig.iter().enumerate() {
+                    let _ = p.write::<i32>(pdata + 0xF4 + i * 4, v);
+                }
+                restored += 1;
+            }
+            return Ok(format!("已恢复 {restored} 名球员的原始属性"));
+        }
+        let players = collect_our_players(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &self.team_mode())?;
+        if players.is_empty() {
+            bail!("未在比赛中找到我方球员");
+        }
+        let mut count = 0usize;
+        for pl in players {
+            if self.attr_backup.contains_key(&pl.pdata) {
+                continue;
+            }
+            let mut orig = [0i32; 34];
+            let mut ok = true;
+            for i in 0..34 {
+                let v: i32 = p.read(pl.pdata + 0xF4 + i * 4).unwrap_or(-1);
+                if !(0..=120).contains(&v) {
+                    ok = false;
+                    break;
+                }
+                orig[i] = v;
+            }
+            if !ok {
+                continue;
+            }
+            for i in 0..34 {
+                let _ = p.write::<i32>(pl.pdata + 0xF4 + i * 4, 99);
+            }
+            self.attr_backup.insert(pl.pdata, orig);
+            count += 1;
+        }
+        Ok(format!("已将我方 {count} 名场上球员全部 34 项属性拉满 99"))
+    }
+
+    // ============================================================
+    // 9. 比赛内我方全员 5★ 花式 (pdata+0x234 & 同步指针 = 4)
+    // ============================================================
+    pub fn our_team_5star_skills(&self) -> bool {
+        !self.skill_backup.is_empty()
+    }
+
+    pub fn set_our_team_5star_skills(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            let n = self.skill_backup.len();
+            for (pdata, sync_addr, orig) in self.skill_backup.drain(..) {
+                let _ = p.write::<i32>(pdata + 0x234, orig);
+                if let Some(sa) = sync_addr {
+                    let _ = p.write::<i32>(sa, orig);
+                }
+            }
+            return Ok(format!("已恢复 {n} 名球员的原始花式星级"));
+        }
+        let players = collect_our_players(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &self.team_mode())?;
+        if players.is_empty() {
+            bail!("未在比赛中找到我方球员");
+        }
+        let mut count = 0usize;
+        for pl in players {
+            let orig: i32 = p.read(pl.pdata + 0x234).unwrap_or(-1);
+            if !(0..=5).contains(&orig) {
+                continue;
+            }
+            let _ = p.write::<i32>(pl.pdata + 0x234, 4); // 4 = 5★ Skill Moves
+            // 同步写入实时动画花式等级 (0x6d97ff4: [[[[[player+0x98]+0x20]+0xB68]+0xF8]+0x48])
+            let sync = resolve_skill_sync_addr(&p, pl.player);
+            if let Some(sa) = sync {
+                let _ = p.write::<i32>(sa, 4);
+            }
+            self.skill_backup.push((pl.pdata, sync, orig));
+            count += 1;
+        }
+        Ok(format!("已将我方 {count} 名球员花式技巧设为 5★"))
+    }
+
+    // ============================================================
+    // 10. 比赛内实时给当前我方全员赋予所选 PlayStyles / PlayStyle+
+    //     (0x6d9cce1: pdata + 0x1C4 + bit = 1 或 2)
+    // ============================================================
+    pub fn apply_playstyles_in_match(&self, normal: &[u32], plus: &[u32]) -> Result<String> {
+        if normal.is_empty() && plus.is_empty() {
+            bail!("请先在「球员编辑」页勾选至少一个比赛风格");
+        }
+        let p = self.proc()?;
+        let players = collect_our_players(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &self.team_mode())?;
+        if players.is_empty() {
+            bail!("未在比赛中找到我方球员");
+        }
+        for pl in &players {
+            for &b in normal {
+                if b <= 46 {
+                    let _ = p.write::<u8>(pl.pdata + 0x1C4 + b as usize, 1);
+                }
+            }
+            for &b in plus {
+                if b <= 46 {
+                    let _ = p.write::<u8>(pl.pdata + 0x1C4 + b as usize, 2);
+                }
+            }
+        }
+        Ok(format!(
+            "已实时为我方 {} 名场上球员注入 {} 个普通风格 + {} 个金标 PlayStyle+",
+            players.len(),
+            normal.len(),
+            plus.len()
+        ))
+    }
+
+    // ============================================================
+    // 11. 比赛内全局属性增量 (House Rules Delta: MatchRules + 0x2CA0, 34 项 f32)
+    // ============================================================
+    pub fn set_house_rules_attr_delta(&self, delta: f32) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        for i in 0..34usize {
+            p.write::<f32>(rules + 0x2CA0 + i * 4, delta)?;
+        }
+        Ok(format!("已设置全员局内属性增量 {:+.0}", delta))
+    }
+
+    // ============================================================
+    // 12. Cat 1: 关闭射门/传球误差 (百发百中, lxDisableKickError @ 0x6D9E248)
+    //     DebugFlags = *(g_Gameplay + 0x70); *(u64*)(DebugFlags + 0x18) = 0xF / 0
+    // ============================================================
+    pub fn set_disable_kick_error(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        let dbg = get_debug_flags(&p, self.gameplay_ptr_addr)?;
+        p.write::<u64>(dbg + 0x18, if on { 0xF } else { 0 })?;
+        self.no_kick_error = on;
+        Ok(if on { "百发百中 (无射门/传球误差) 已开启" } else { "射门/传球误差已恢复默认" }.into())
+    }
+
+    // ============================================================
+    // 13. Cat 1: 强制射门锁死角 (lxForceShotGoalSide @ 0x6D9FC5C)
+    //     DebugFlags + 0xC40 (i32): 0=关闭, 1=左角, 2=右角
+    // ============================================================
+    pub fn set_force_shot_side(&mut self, side: i32) -> Result<String> {
+        let p = self.proc()?;
+        let dbg = get_debug_flags(&p, self.gameplay_ptr_addr)?;
+        p.write::<i32>(dbg + 0xC40, side)?;
+        self.force_shot_side = side;
+        let label = match side {
+            1 => "锁左死角",
+            2 => "锁右死角",
+            _ => "关闭 (恢复自由瞄准)",
+        };
+        Ok(format!("强制射门锁死角: {label}"))
+    }
+
+    // ============================================================
+    // 14. Cat 1: 禁止 CPU 门将出击 (lxSetIsGKRushDisabledForCPU @ 0x6DB0B8C)
+    //     DebugFlags + 0x563 (u8)
+    // ============================================================
+    pub fn set_disable_cpu_gk_rush(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        let dbg = get_debug_flags(&p, self.gameplay_ptr_addr)?;
+        p.write::<u8>(dbg + 0x563, u8::from(on))?;
+        self.no_cpu_gk_rush = on;
+        Ok(if on { "已禁止 CPU 门将出击" } else { "CPU 门将出击已恢复正常" }.into())
+    }
+
+    // ============================================================
+    // 15. Cat 1: 点球常驻瞄准辅助线 (lxSetAlwaysShowPenaltyKickOverlay @ 0x6DAFCA8)
+    //     DebugFlags + 0x566 (u8)
+    // ============================================================
+    pub fn set_penalty_overlay(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        let dbg = get_debug_flags(&p, self.gameplay_ptr_addr)?;
+        p.write::<u8>(dbg + 0x566, u8::from(on))?;
+        self.penalty_overlay = on;
+        Ok(if on { "点球常驻瞄准辅助线已开启" } else { "点球辅助线已恢复默认" }.into())
+    }
+
+    // ============================================================
+    // 16. Cat 1: 封死球门 / 禁止进球 (lxSetDisabledGoals @ 0x6DB0808)
+    //     MatchRules + 0x17E0 + team*8 (u64 bitset): 0=允许, u64::MAX=封死
+    // ============================================================
+    pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        p.write::<u64>(rules + 0x17E0, if home { u64::MAX } else { 0 })?;
+        p.write::<u64>(rules + 0x17E8, if away { u64::MAX } else { 0 })?;
+        self.disable_home_goal = home;
+        self.disable_away_goal = away;
+        Ok(format!(
+            "球门封锁更新: 主队进球={} / 客队进球={}",
+            if home { "已封死" } else { "正常" },
+            if away { "已封死" } else { "正常" }
+        ))
+    }
+
+    // ============================================================
+    // 17. Cat 1: 下一球金球制胜 (lxSetNextGoalGoldenGoal @ 0x6DB0E20)
+    //     MatchRules + 0x16C8 + team (u8)
+    // ============================================================
+    pub fn set_golden_goal(&mut self, home: bool, away: bool) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        p.write::<u8>(rules + 0x16C8, u8::from(home))?;
+        p.write::<u8>(rules + 0x16C9, u8::from(away))?;
+        self.golden_home = home;
+        self.golden_away = away;
+        Ok(format!(
+            "金球制胜: 主队={} / 客队={}",
+            if home { "下一球直接获胜" } else { "关闭" },
+            if away { "下一球直接获胜" } else { "关闭" }
+        ))
+    }
+
+    // ============================================================
+    // 18. Cat 1: 进球倍数 / 一球顶 N 球 (lxSetMoneyBallGoalValue @ 0x6DB0DB0)
+    //     MatchRules + 0x16DC (主队 i32), +0x16E0 (客队 i32)
+    // ============================================================
+    pub fn set_goal_value(&mut self, home_val: i32, away_val: i32) -> Result<String> {
+        let p = self.proc()?;
+        let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
+        let hv = home_val.clamp(1, 99);
+        let av = away_val.clamp(1, 99);
+        p.write::<i32>(rules + 0x16DC, hv)?;
+        p.write::<i32>(rules + 0x16E0, av)?;
+        // 同步到 HUD 显示指针 (*(*g_Gameplay + 0x68) + 0x110)
+        if let Ok(gp) = get_gameplay(&p, self.gameplay_ptr_addr) {
+            if let Ok(p0) = p.read::<u64>(gp) {
+                if is_valid_ptr(p0) {
+                    if let Ok(hud) = p.read::<u64>(p0 as usize + 0x68) {
+                        if is_valid_ptr(hud) {
+                            let _ = p.write::<i32>(hud as usize + 0x110, hv);
+                        }
+                    }
+                }
+            }
+        }
+        self.home_goal_val = hv;
+        self.away_goal_val = av;
+        Ok(format!("进球分值已设: 主队 1球={hv}分 / 客队 1球={av}分"))
+    }
+
+    // ============================================================
+    // 19. Cat 1: 局内实时修改 CPU 难度 (lxSetCPUDifficulty @ 0x6D9A994)
+    //     MatchData + 0xFF2C + team*0x10: { f32 atk_s, f32 def_s, i32 atk_lvl, i32 def_lvl }
+    // ============================================================
+    pub fn set_cpu_difficulty(&self, level: i32) -> Result<String> {
+        let &(lvl, name, scalar) = DIFFICULTY_LEVELS
+            .iter()
+            .find(|&&(id, _, _)| id == level)
+            .ok_or_else(|| anyhow!("无效的难度等级: {level}"))?;
+        let p = self.proc()?;
+        let mdata = get_match_data(&p, self.gameplay_ptr_addr)?;
+        for team in 0..2usize {
+            let base = mdata + 0xFF2C + team * 0x10;
+            p.write::<f32>(base, scalar)?;
+            p.write::<f32>(base + 4, scalar)?;
+            p.write::<i32>(base + 8, lvl)?;
+            p.write::<i32>(base + 12, lvl)?;
+            // +0x11290 + team*0x20 bit 0 = 传奇/竞争者标记 (level >= 5)
+            let flag_addr = mdata + 0x11290 + team * 0x20;
+            if let Ok(mut flags) = p.read::<u64>(flag_addr) {
+                if lvl >= 5 {
+                    flags |= 1;
+                } else {
+                    flags &= !1;
+                }
+                let _ = p.write::<u64>(flag_addr, flags);
+            }
+        }
+        Ok(format!("局内 CPU 难度已切换为: {name} (Lv.{lvl})"))
+    }
+
+    // ============================================================
+    // 20. Cat 2: 读取当前镜头与球场信息 (cam_sys = *(*g_Gameplay + 0x60))
+    // ============================================================
+    pub fn read_camera_stadium_info(&self) -> Option<CameraStadiumInfo> {
+        let p = self.proc.as_ref()?;
+        let cam = get_cam_sys(p, self.gameplay_ptr_addr).ok()?;
+        let camera_name = read_eastl_string(p, cam + 0xB0).unwrap_or_else(|| "未知".into());
+        let transition_speed: f32 = p.read(cam + 0x68).unwrap_or(0.0);
+        let lookat_active: u8 = p.read(cam + 0xA0).unwrap_or(0);
+        let lx: f32 = p.read(cam + 0x90).unwrap_or(0.0);
+        let ly: f32 = p.read(cam + 0x94).unwrap_or(0.0);
+        let lz: f32 = p.read(cam + 0x98).unwrap_or(0.0);
+        let (stadium_id, half_length_min, cpu_difficulty) = match get_match_data(p, self.gameplay_ptr_addr) {
+            Ok(md) => (
+                p.read::<i32>(md + 0xFF04).unwrap_or(0),
+                p.read::<i32>(md + 0xFF24).unwrap_or(0),
+                p.read::<i32>(md + 0xFF34).unwrap_or(0),
+            ),
+            Err(_) => (0, 0, 0),
+        };
+        Some(CameraStadiumInfo {
+            camera_name,
+            transition_speed,
+            lookat_active: lookat_active != 0,
+            lookat_pos: [lx, ly, lz],
+            stadium_id,
+            half_length_min,
+            cpu_difficulty,
+        })
+    }
+
+    /// Cat 2: 调整镜头过渡平滑时长 (cam_sys + 0x68, 单位秒)
+    pub fn set_camera_transition_speed(&self, sec: f32) -> Result<String> {
+        let p = self.proc()?;
+        let cam = get_cam_sys(&p, self.gameplay_ptr_addr)?;
+        let v = sec.clamp(0.0, 10.0);
+        p.write::<f32>(cam + 0x68, v)?;
+        Ok(format!("镜头切换过渡时长已设为 {v:.2} 秒"))
+    }
+
+    /// Cat 2: 镜头自由注视点覆盖 (lxSetCameraLookatPos @ 0x6DB04EC: cam_sys+0x90 & +0xA0)
+    pub fn set_camera_lookat(&self, pos: Option<[f32; 3]>) -> Result<String> {
+        let p = self.proc()?;
+        let cam = get_cam_sys(&p, self.gameplay_ptr_addr)?;
+        match pos {
+            Some([x, y, z]) => {
+                p.write::<f32>(cam + 0x90, x)?;
+                p.write::<f32>(cam + 0x94, y)?;
+                p.write::<f32>(cam + 0x98, z)?;
+                p.write::<f32>(cam + 0x9C, 0.0)?;
+                p.write::<u8>(cam + 0xA0, 1)?;
+                Ok(format!("已锁定镜头注视点 ({x:.1}, {y:.1}, {z:.1})"))
+            }
+            None => {
+                p.write::<u8>(cam + 0xA0, 0)?;
+                Ok("已恢复镜头默认跟随足球".into())
+            }
+        }
+    }
+
+    // ============================================================
+    // 21. Cat 3: 内存 TDB 球员库加载与直改封装
+    // ============================================================
+    pub fn load_player_catalog(&self) -> Result<PlayerCatalog> {
+        let p = self.proc()?;
+        PlayerCatalog::load(&p, &self.cfg)
+    }
+
+    pub fn write_tdb_player(
+        &self,
+        catalog: &mut PlayerCatalog,
+        player_id: u32,
+        patch: &DirectPlayerWrite,
+    ) -> Result<String> {
+        let p = self.proc()?;
+        catalog.apply_write(&p, &self.cfg, player_id, patch)
+    }
+
+    pub fn write_career_batch(
+        &self,
+        catalog: &mut PlayerCatalog,
+        batch: &CareerBatchWrite,
+        playstyles: &[u32],
+        playstyles_plus: &[u32],
+    ) -> Result<String> {
+        let p = self.proc()?;
+        catalog.apply_career_batch(&p, &self.cfg, batch, playstyles, playstyles_plus)
+    }
+}
+
+impl Drop for Trainer {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+// ============================================================
+// 底层辅助函数
+// ============================================================
+struct LivePlayer {
+    player: usize,
+    fatigue: usize,
+    pdata: usize,
+}
+
+pub fn resolve_gameplay_ptr(p: &GameProcess, cfg: &Config) -> usize {
+    if !cfg.gameplay.signature.trim().is_empty() {
+        if let Ok(hit) = p.aob_scan(&cfg.gameplay.signature) {
+            if let Ok(target) = p.read_rip_target(hit, 3, 7) {
+                if target > p.module_base && target < p.module_base + p.module_size {
+                    return target;
+                }
+            }
+        }
+    }
+    p.module_base + cfg.gameplay.fallback_offset as usize
+}
+
+fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let out: Result<Vec<u8>> = s
+        .split_whitespace()
+        .map(|t| u8::from_str_radix(t, 16).map_err(|_| anyhow!("无效十六进制字节: {t}")))
+        .collect();
+    let v = out?;
+    if v.is_empty() {
+        bail!("patch_bytes 不能为空");
+    }
+    Ok(v)
+}
+
+fn is_valid_ptr(v: u64) -> bool {
+    v >= 0x10000 && v < 0x0000_7FFF_FFFF_0000 && (v & 7) == 0
+}
+
+fn get_gameplay(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    if gp_ptr_addr == 0 {
+        bail!("未定位到 g_Gameplay");
+    }
+    let gp: u64 = p.read(gp_ptr_addr)?;
+    if !is_valid_ptr(gp) {
+        bail!("当前未进入比赛 (g_Gameplay 为空)");
+    }
+    Ok(gp as usize)
+}
+
+fn get_match_clock(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let clock: u64 = p.read(gp + 0x58)?;
+    if !is_valid_ptr(clock) {
+        bail!("当前未进入比赛 (MatchClock 为空)");
+    }
+    Ok(clock as usize)
+}
+
+fn get_match_rules(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let r0: u64 = p.read(gp + 0x40)?;
+    if !is_valid_ptr(r0) {
+        bail!("MatchRules 上层对象为空");
+    }
+    let rules: u64 = p.read(r0 as usize + 0xEE8)?;
+    if !is_valid_ptr(rules) {
+        bail!("MatchRules 为空 (未进入比赛)");
+    }
+    Ok(rules as usize)
+}
+
+fn get_debug_flags(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let dbg: u64 = p.read(gp + 0x70)?;
+    if !is_valid_ptr(dbg) {
+        bail!("DebugFlags 为空 (请确认已进入比赛)");
+    }
+    Ok(dbg as usize)
+}
+
+fn get_match_data(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let m0: u64 = p.read(gp + 0x30)?;
+    if !is_valid_ptr(m0) {
+        bail!("MatchData 指针链为空 (+0x30)");
+    }
+    let m1: u64 = p.read(m0 as usize)?;
+    if !is_valid_ptr(m1) {
+        bail!("MatchData 指针链为空 (一级)");
+    }
+    let m2: u64 = p.read(m1 as usize)?;
+    if !is_valid_ptr(m2) {
+        bail!("MatchData 为空 (未进入比赛)");
+    }
+    Ok(m2 as usize)
+}
+
+fn get_cam_sys(p: &GameProcess, gp_ptr_addr: usize) -> Result<usize> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let p0: u64 = p.read(gp)?;
+    if !is_valid_ptr(p0) {
+        bail!("GameplaySys 为空");
+    }
+    let cam: u64 = p.read(p0 as usize + 0x60)?;
+    if !is_valid_ptr(cam) {
+        bail!("CameraSystem 为空 (未进入比赛)");
+    }
+    Ok(cam as usize)
+}
+
+/// 读取 EA `eastl::string` (SSO: 若 [addr+0x0F] & 0x80 != 0 则为堆指针 [addr+0x00]，否则内联)
+fn read_eastl_string(p: &GameProcess, addr: usize) -> Option<String> {
+    let mut raw = [0u8; 24];
+    p.read_bytes(addr, &mut raw).ok()?;
+    if (raw[15] & 0x80) != 0 {
+        let ptr = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+        if !is_valid_ptr(ptr) {
+            return None;
+        }
+        let mut buf = [0u8; 64];
+        p.read_bytes(ptr as usize, &mut buf).ok()?;
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..nul]).to_string())
+    } else {
+        let nul = raw[..15].iter().position(|&b| b == 0).unwrap_or(15);
+        Some(String::from_utf8_lossy(&raw[..nul]).to_string())
+    }
+}
+
+fn get_score_table(p: &GameProcess, rules: usize) -> Result<usize> {
+    let s0: u64 = p.read(rules + 0xBD8)?;
+    if !is_valid_ptr(s0) {
+        bail!("比分对象未就绪");
+    }
+    let s1: u64 = p.read(s0 as usize + 0xF68)?;
+    if !is_valid_ptr(s1) {
+        bail!("比分统计未就绪");
+    }
+    let tbl: u64 = p.read(s1 as usize + 0x38FE0)?;
+    if !is_valid_ptr(tbl) {
+        bail!("比分表为空");
+    }
+    Ok(tbl as usize)
+}
+
+fn read_team_score(p: &GameProcess, score_tbl: usize, team: u32) -> i32 {
+    let opp = if team == 0 { 1 } else { 0 };
+    let own_goals: i32 = p.read(score_tbl + opp as usize * 0x238F8 + 0x226B8).unwrap_or(0);
+    let mut sum = own_goals;
+    let base = score_tbl + team as usize * 0x238F8 + 0x22D74;
+    for i in 0..6usize {
+        let cnt: i32 = p.read(base + i * 4).unwrap_or(0);
+        let weight = if i == 0 { 1 } else { (i + 1) as i32 };
+        sum += cnt.saturating_mul(weight);
+    }
+    sum
+}
+
+fn resolve_skill_sync_addr(p: &GameProcess, player: usize) -> Option<usize> {
+    let a = p.read::<u64>(player + 0x98).ok().filter(|&v| is_valid_ptr(v))?;
+    let b = p.read::<u64>(a as usize + 0x20).ok().filter(|&v| is_valid_ptr(v))?;
+    let c = p.read::<u64>(b as usize + 0xB68).ok().filter(|&v| is_valid_ptr(v))?;
+    let d = p.read::<u64>(c as usize + 0xF8).ok().filter(|&v| is_valid_ptr(v))?;
+    let e = p.read::<u64>(d as usize + 0x48).ok().filter(|&v| is_valid_ptr(v))?;
+    Some(e as usize)
+}
+
+fn detect_target_teams(p: &GameProcess, player_mgr: usize, cfg: &StaminaCfg, mode: &str) -> Vec<u32> {
+    match mode {
+        "home" => return vec![0],
+        "away" => return vec![1],
+        "both" => return vec![0, 1],
+        _ => {}
+    }
+    let mut human = Vec::new();
+    let Ok(teams_arr) = p.read::<u64>(player_mgr + cfg.teams_array_offset as usize) else {
+        return human;
+    };
+    if !is_valid_ptr(teams_arr) {
+        return human;
+    }
+    for team in 0..2u32 {
+        let Ok(team_ptr) = p.read::<u64>(teams_arr as usize + team as usize * 8) else { continue };
+        if !is_valid_ptr(team_ptr) {
+            continue;
+        }
+        let Ok(u_begin) = p.read::<u64>(team_ptr as usize + cfg.team_users_offset as usize) else { continue };
+        let Ok(u_end) = p.read::<u64>(team_ptr as usize + cfg.team_users_offset as usize + 8) else { continue };
+        if is_valid_ptr(u_begin) && u_end > u_begin && (u_end - u_begin) <= 64 * 8 {
+            human.push(team);
+        }
+    }
+    human
+}
+
+fn collect_team_players(
+    p: &GameProcess,
+    player_mgr: usize,
+    match_clock: u64,
+    team: u32,
+    cfg: &StaminaCfg,
+) -> Vec<LivePlayer> {
+    let mut out = Vec::new();
+    let vec_addr = player_mgr + cfg.player_list_offset as usize + team as usize * cfg.team_list_stride as usize;
+    let (Ok(begin), Ok(end)) = (p.read::<u64>(vec_addr), p.read::<u64>(vec_addr + 8)) else {
+        return out;
+    };
+    if !is_valid_ptr(begin) || end <= begin || end - begin > 32 * 8 {
+        return out;
+    }
+    let count = ((end - begin) / 8) as usize;
+    for i in 0..count {
+        let Ok(player) = p.read::<u64>(begin as usize + i * 8) else { continue };
+        if !is_valid_ptr(player) {
+            continue;
+        }
+        if let Ok(pclk) = p.read::<u64>(player as usize + cfg.player_clock_off as usize) {
+            if pclk != match_clock {
+                continue;
+            }
+        }
+        let Ok(fatigue) = p.read::<u64>(player as usize + cfg.player_fatigue_off as usize) else { continue };
+        if !is_valid_ptr(fatigue) {
+            continue;
+        }
+        let lt: f32 = p.read(fatigue as usize + cfg.long_fatigue_off as usize).unwrap_or(-1.0);
+        let st: f32 = p.read(fatigue as usize + cfg.short_fatigue_off as usize).unwrap_or(-1.0);
+        if !(0.0..=1.5).contains(&lt) || !(0.0..=1.5).contains(&st) {
+            continue;
+        }
+        let pdata = p.read::<u64>(fatigue as usize + 0x18).unwrap_or(0);
+        if !is_valid_ptr(pdata) {
+            continue;
+        }
+        out.push(LivePlayer {
+            player: player as usize,
+            fatigue: fatigue as usize,
+            pdata: pdata as usize,
+        });
+    }
+    out
+}
+
+fn collect_our_players(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<Vec<LivePlayer>> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let clock: u64 = p.read(gp + 0x58)?;
+    if !is_valid_ptr(clock) {
+        bail!("MatchClock 为空");
+    }
+    let p0: u64 = p.read(gp)?;
+    if !is_valid_ptr(p0) {
+        bail!("PlayerSys 为空");
+    }
+    let player_mgr: u64 = p.read(p0 as usize)?;
+    if !is_valid_ptr(player_mgr) {
+        bail!("PlayerManager 为空");
+    }
+    let teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
+    let mut all = Vec::new();
+    for t in teams {
+        all.extend(collect_team_players(p, player_mgr as usize, clock, t, cfg));
+    }
+    Ok(all)
+}
+
+fn apply_stamina_tick(
+    p: &GameProcess,
+    gp_ptr_addr: usize,
+    cfg: &StaminaCfg,
+    mode: &str,
+    refill_our: bool,
+    drain_opp: bool,
+) -> Result<()> {
+    let gp = get_gameplay(p, gp_ptr_addr)?;
+    let clock: u64 = p.read(gp + 0x58)?;
+    if !is_valid_ptr(clock) {
+        return Ok(());
+    }
+    let p0: u64 = p.read(gp)?;
+    if !is_valid_ptr(p0) {
+        return Ok(());
+    }
+    let player_mgr: u64 = p.read(p0 as usize)?;
+    if !is_valid_ptr(player_mgr) {
+        return Ok(());
+    }
+    let our_teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
+    if refill_our {
+        for &t in &our_teams {
+            for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+                let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 0.0);
+                let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 0.0);
+            }
+        }
+    }
+    if drain_opp && !our_teams.is_empty() {
+        for t in 0..2u32 {
+            if !our_teams.contains(&t) {
+                for pl in collect_team_players(p, player_mgr as usize, clock, t, cfg) {
+                    let _ = p.write::<f32>(pl.fatigue + cfg.long_fatigue_off as usize, 1.0);
+                    let _ = p.write::<f32>(pl.fatigue + cfg.short_fatigue_off as usize, 1.0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_match_info_raw(p: &GameProcess, gp_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Option<MatchInfo> {
+    let gp: u64 = p.read(gp_ptr_addr).ok()?;
+    if !is_valid_ptr(gp) {
+        return Some(MatchInfo {
+            in_match: false,
+            half: 0,
+            display_seconds: 0.0,
+            clock_speed: 1.0,
+            home_score: 0,
+            away_score: 0,
+            human_teams: vec![],
+            our_players: 0,
+            opp_players: 0,
+        });
+    }
+    let clock: u64 = p.read(gp as usize + 0x58).ok()?;
+    if !is_valid_ptr(clock) {
+        return Some(MatchInfo {
+            in_match: false,
+            half: 0,
+            display_seconds: 0.0,
+            clock_speed: 1.0,
+            home_score: 0,
+            away_score: 0,
+            human_teams: vec![],
+            our_players: 0,
+            opp_players: 0,
+        });
+    }
+    let raw_elapsed: f32 = p.read(clock as usize + 0x24).unwrap_or(0.0);
+    let scale: f32 = p.read(clock as usize + 0x3C).unwrap_or(1.0);
+    let half: u32 = p.read(clock as usize + 0x4C).unwrap_or(0);
+    let clock_speed: f32 = p.read(clock as usize + 0x70).unwrap_or(1.0);
+    let prev_sec = match half {
+        0 => 0.0,
+        1 => 45.0 * 60.0,
+        2 => 90.0 * 60.0,
+        3 => 105.0 * 60.0,
+        _ => 120.0 * 60.0,
+    };
+    let display_seconds = prev_sec + (raw_elapsed / 60.0) * scale;
+
+    let (mut home_score, mut away_score) = (0, 0);
+    if let Ok(rules) = get_match_rules(p, gp_ptr_addr) {
+        if let Ok(tbl) = get_score_table(p, rules) {
+            home_score = read_team_score(p, tbl, 0);
+            away_score = read_team_score(p, tbl, 1);
+        }
+    }
+
+    let mut human_teams = Vec::new();
+    let mut our_players = 0usize;
+    let mut opp_players = 0usize;
+    if let Ok(p0) = p.read::<u64>(gp as usize) {
+        if is_valid_ptr(p0) {
+            if let Ok(player_mgr) = p.read::<u64>(p0 as usize) {
+                if is_valid_ptr(player_mgr) {
+                    human_teams = detect_target_teams(p, player_mgr as usize, cfg, mode);
+                    for t in 0..2u32 {
+                        let n = collect_team_players(p, player_mgr as usize, clock, t, cfg).len();
+                        if human_teams.contains(&t) {
+                            our_players += n;
+                        } else {
+                            opp_players += n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(MatchInfo {
+        in_match: true,
+        half,
+        display_seconds,
+        clock_speed,
+        home_score,
+        away_score,
+        human_teams,
+        our_players,
+        opp_players,
+    })
+}
+
+/// 发出短提示音 (高音=开启，低音=关闭，用于全局快捷键反馈)
+pub fn beep(high: bool) {
+    std::thread::spawn(move || unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::Beep;
+        Beep(if high { 880 } else { 520 }, 60);
+    });
+}
+
+/// 轮询全局功能键 F1..F6 的边沿触发状态
+pub struct HotkeyPoller {
+    prev: [bool; 6],
+}
+
+impl HotkeyPoller {
+    pub fn new() -> Self {
+        Self { prev: [false; 6] }
+    }
+
+    /// 返回本次新按下的键序号 (1..=6 对应 F1..=F6)
+    pub fn poll(&mut self) -> Vec<u8> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+        };
+        let keys = [VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6];
+        let mut fired = Vec::new();
+        for (i, &vk) in keys.iter().enumerate() {
+            let down = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
+            if down && !self.prev[i] {
+                fired.push((i + 1) as u8);
+            }
+            self.prev[i] = down;
+        }
+        fired
+    }
+}

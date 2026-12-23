@@ -1,0 +1,29 @@
+[package]
+name = "fc27_trainer"
+version = "0.3.0"
+edition = "2021"
+description = "EA SPORTS FC 27 离线单机修改器 (GPUI 界面 + 静态逆向实时修改 + Live Editor 联动)"
+
+[dependencies]
+gpui = "0.3"
+gpui_platform = "0.3"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+anyhow = "1"
+parking_lot = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,0 +1,1796 @@
+mod config;
+mod debugwatch;
+mod process;
+mod scanner;
+mod tdb;
+mod trainer;
+
+use config::{position_name, Config, PlaystyleDef, DIFFICULTY_LEVELS, POSITIONS};
+use gpui::{
+    div, prelude::*, px, rgb, size, App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle,
+    KeyDownEvent, SharedString, Stateful, Window, WindowBounds, WindowOptions,
+};
+use std::collections::BTreeSet;
+use std::time::Duration;
+use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog};
+use trainer::{beep, CameraStadiumInfo, HotkeyPoller, Trainer};
+
+// ---------------- 配色 ----------------
+const BG: u32 = 0x11141a;
+const PANEL: u32 = 0x1b1f29;
+const CARD: u32 = 0x222735;
+const BTN: u32 = 0x2b3142;
+const BTN_HOVER: u32 = 0x3b4359;
+const ACCENT: u32 = 0x00c389; // FC 绿
+const GOLD: u32 = 0xd9a738;
+const DANGER: u32 = 0xd9534f;
+const TEXT: u32 = 0xe8ebf2;
+const DIM: u32 = 0x8b93a6;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Match,
+    Camera,
+    Browser,
+    Player,
+    Career,
+    Log,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveInput {
+    None,
+    PlayerId,
+    JumpMin,
+    PlayerSearch,
+}
+
+struct TrainerApp {
+    focus: FocusHandle,
+    tab: Tab,
+    active_input: ActiveInput,
+    trainer: Trainer,
+    styles: Vec<PlaystyleDef>,
+    log: Vec<SharedString>,
+    match_status: SharedString,
+    cam_info: Option<CameraStadiumInfo>,
+    hotkeys_enabled: bool,
+    // 比赛页输入
+    jump_min_str: String,
+    // 镜头页坐标
+    lookat_pos: [f32; 3],
+    cam_trans_sec: f32,
+    // 内存球员库 (TDB)
+    catalog: Option<PlayerCatalog>,
+    search_query: String,
+    only_career_team: bool,
+    search_results: Vec<usize>,
+    selected_player_label: SharedString,
+    // 球员编辑页状态 (纯内存直改)
+    player_id_str: String,
+    sel_styles: BTreeSet<u32>,
+    sel_styles_plus: BTreeSet<u32>,
+    positions: Vec<i32>,
+    append_positions: bool,
+    form_val: i32, // 0..5 (teamplayerlinks.form)
+    apply_form: bool,
+    heal_clear_cards: bool,
+    perm_5star: bool,
+    perm_pot99: bool,
+    perm_ovr99: bool,
+    perm_all99: bool,
+    perm_rejuv: bool,
+    replace_playstyles_mem: bool,
+    active_category: SharedString,
+    // 生涯模式页状态 (纯内存直改)
+    career: CareerBatchWrite,
+}
+
+impl TrainerApp {
+    fn new(cfg: Config, cx: &mut Context<Self>) -> Self {
+        let styles = cfg.playstyle_list();
+        let focus = cx.focus_handle();
+
+        // 后台轮询：每 120ms 检测全局快捷键 F1..F6，每 ~1s 刷新比赛与镜头状态
+        cx.spawn(async move |this, cx| {
+            let mut poller = HotkeyPoller::new();
+            let mut tick = 0u32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let keys = poller.poll();
+                tick = tick.wrapping_add(1);
+                let need_refresh = tick % 8 == 0;
+                if keys.is_empty() && !need_refresh {
+                    continue;
+                }
+                let ok = this.update(cx, |app, cx| {
+                    let mut changed = false;
+                    if app.hotkeys_enabled && !keys.is_empty() {
+                        for k in keys {
+                            app.handle_hotkey(k);
+                            changed = true;
+                        }
+                    }
+                    if need_refresh && app.trainer.is_attached() {
+                        app.refresh_match_status();
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            focus,
+            tab: Tab::Match,
+            active_input: ActiveInput::None,
+            trainer: Trainer::new(cfg),
+            styles,
+            log: vec!["FC27 独立修改器 v0.3 已就绪 (纯内存直改，零 Live Editor 依赖) — 仅限离线单机".into()],
+            match_status: "未连接".into(),
+            cam_info: None,
+            hotkeys_enabled: true,
+            jump_min_str: "89".into(),
+            lookat_pos: [0.0, 20.0, 0.0],
+            cam_trans_sec: 1.0,
+            catalog: None,
+            search_query: String::new(),
+            only_career_team: false,
+            search_results: Vec::new(),
+            selected_player_label: "可在「内存球员库」中搜索并点选球员".into(),
+            player_id_str: "0".into(),
+            sel_styles: BTreeSet::new(),
+            sel_styles_plus: BTreeSet::new(),
+            positions: Vec::new(),
+            append_positions: true,
+            form_val: 5,
+            apply_form: false,
+            heal_clear_cards: false,
+            perm_5star: false,
+            perm_pot99: false,
+            perm_ovr99: false,
+            perm_all99: false,
+            perm_rejuv: false,
+            replace_playstyles_mem: false,
+            active_category: "全部".into(),
+            career: CareerBatchWrite {
+                team_max_form_and_heal: true,
+                team_anti_aging: false,
+                team_5star_all: false,
+                team_potential_99: false,
+                team_all_99: false,
+                team_apply_playstyles: false,
+                youth_potential_99: false,
+                boost_club_rating: false,
+            },
+        }
+    }
+
+    fn handle_hotkey(&mut self, key: u8) {
+        if !self.trainer.is_attached() {
+            return;
+        }
+        match key {
+            1 => {
+                let next = !self.trainer.timer_frozen();
+                let r = self.trainer.set_timer_frozen(next).map(|_| {
+                    beep(next);
+                    if next { "[F1] 比赛时间已冻结" } else { "[F1] 比赛时间已解冻" }
+                });
+                self.report(r);
+            }
+            2 => {
+                let next = !self.trainer.infinite_stamina();
+                let r = self.trainer.set_infinite_stamina(next).map(|_| {
+                    beep(next);
+                    if next { "[F2] 我方无限体力：开启" } else { "[F2] 我方无限体力：关闭" }
+                });
+                self.report(r);
+            }
+            3 => {
+                let next = !self.trainer.opp_zero_stamina();
+                let r = self.trainer.set_opp_zero_stamina(next).map(|_| {
+                    beep(next);
+                    if next { "[F3] 对手全员零体力：开启" } else { "[F3] 对手全员零体力：关闭" }
+                });
+                self.report(r);
+            }
+            4 => {
+                let r = self.trainer.trigger_half_end().map(|m| {
+                    beep(true);
+                    format!("[F4] {m}")
+                });
+                self.report(r);
+            }
+            5 => {
+                let next = !self.trainer.our_team_99();
+                let r = self.trainer.set_our_team_99(next).map(|m| {
+                    beep(next);
+                    format!("[F5] {m}")
+                });
+                self.report(r);
+            }
+            6 => {
+                let next = !self.trainer.no_rules_enabled();
+                let r = self.trainer.set_no_rules(next).map(|m| {
+                    beep(next);
+                    format!("[F6] {m}")
+                });
+                self.report(r);
+            }
+            _ => {}
+        }
+        self.refresh_match_status();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_input == ActiveInput::None {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        let is_search = self.active_input == ActiveInput::PlayerSearch;
+
+        if ev.keystroke.modifiers.control && key.eq_ignore_ascii_case("v") {
+            if let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                if is_search {
+                    self.search_query = txt.chars().filter(|c| !c.is_control()).take(40).collect();
+                    self.run_catalog_search();
+                    cx.notify();
+                } else {
+                    let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if !digits.is_empty() {
+                        self.active_buf_mut().replace_range(.., &digits);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        match key {
+            "backspace" => {
+                if is_search {
+                    self.search_query.pop();
+                    self.run_catalog_search();
+                } else {
+                    let b = self.active_buf_mut();
+                    b.pop();
+                    if b.is_empty() {
+                        b.push('0');
+                    }
+                }
+                cx.notify();
+            }
+            "escape" | "enter" => {
+                self.active_input = ActiveInput::None;
+                cx.notify();
+            }
+            "space" if is_search => {
+                if self.search_query.len() < 40 {
+                    self.search_query.push(' ');
+                    self.run_catalog_search();
+                    cx.notify();
+                }
+            }
+            _ => {
+                if let Some(ch) = ev.keystroke.key_char.as_deref().or(Some(key)) {
+                    if is_search {
+                        if ch.chars().count() == 1
+                            && !ch.chars().any(|c| c.is_control())
+                            && self.search_query.len() < 40
+                        {
+                            self.search_query.push_str(ch);
+                            self.run_catalog_search();
+                            cx.notify();
+                        }
+                    } else if ch.len() == 1 && ch.chars().all(|c| c.is_ascii_digit()) {
+                        let max_len = match self.active_input {
+                            ActiveInput::JumpMin => 3,
+                            ActiveInput::PlayerId => 9,
+                            ActiveInput::None | ActiveInput::PlayerSearch => 0,
+                        };
+                        let b = self.active_buf_mut();
+                        if b == "0" {
+                            b.clear();
+                        }
+                        if b.len() < max_len {
+                            b.push_str(ch);
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn active_buf_mut(&mut self) -> &mut String {
+        match self.active_input {
+            ActiveInput::PlayerId => &mut self.player_id_str,
+            ActiveInput::JumpMin => &mut self.jump_min_str,
+            ActiveInput::PlayerSearch => &mut self.search_query,
+            ActiveInput::None => &mut self.player_id_str,
+        }
+    }
+
+    fn player_id(&self) -> u32 {
+        self.player_id_str.parse().unwrap_or(0)
+    }
+
+    fn ensure_catalog_loaded(&mut self) -> bool {
+        if self.catalog.is_some() {
+            return true;
+        }
+        match self.trainer.load_player_catalog() {
+            Ok(cat) => {
+                let cnt = cat.players.len();
+                let tbls = cat.total_tables;
+                self.catalog = Some(cat);
+                self.run_catalog_search();
+                self.push_log(format!("已从游戏内存加载 {cnt} 名球员 (共 {tbls} 张 TDB 表)"));
+                true
+            }
+            Err(e) => {
+                self.push_log(format!("❌ 加载内存数据库失败: {e}"));
+                false
+            }
+        }
+    }
+
+    fn run_catalog_search(&mut self) {
+        let Some(ref cat) = self.catalog else {
+            self.search_results.clear();
+            return;
+        };
+        let career_tid = if self.only_career_team {
+            cat.career_team.as_ref().map(|(tid, _)| *tid)
+        } else {
+            None
+        };
+        let terms: Vec<String> = self
+            .search_query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut out = Vec::with_capacity(40);
+        for (i, pl) in cat.players.iter().enumerate() {
+            if let Some(tid) = career_tid {
+                if pl.team_id != tid {
+                    continue;
+                }
+            }
+            if terms.is_empty() || terms.iter().all(|t| pl.search_key.contains(t)) {
+                out.push(i);
+                if out.len() >= 40 {
+                    break;
+                }
+            }
+        }
+        self.search_results = out;
+    }
+
+    fn load_player_into_editor(&mut self, cat_idx: usize) {
+        let Some(ref cat) = self.catalog else { return };
+        let Some(pl) = cat.players.get(cat_idx).cloned() else { return };
+        self.player_id_str = pl.player_id.to_string();
+        self.selected_player_label = format!(
+            "{} ({} | OVR {} / POT {} | {}★花式/{}★逆足 | Form {}/5)",
+            pl.name,
+            pl.team_name,
+            pl.overall,
+            pl.potential,
+            pl.skill_moves + 1,
+            pl.weak_foot,
+            pl.form
+        )
+        .into();
+        self.sel_styles = pl.playstyle_bits().into_iter().collect();
+        self.sel_styles_plus = pl.playstyle_plus_bits().into_iter().collect();
+        for &b in &self.sel_styles_plus {
+            self.sel_styles.remove(&b);
+        }
+        self.positions = pl.positions.clone();
+        self.form_val = pl.form.clamp(0, 5);
+        self.append_positions = false;
+        self.tab = Tab::Player;
+        self.push_log(format!("已载入内存球员 {} (ID {}) 到编辑器", pl.name, pl.player_id));
+    }
+
+    fn build_direct_write(&self) -> DirectPlayerWrite {
+        DirectPlayerWrite {
+            overall: self.perm_ovr99.then_some(99),
+            potential: self.perm_pot99.then_some(99),
+            all_attrs_99: self.perm_all99,
+            skill_moves: self.perm_5star.then_some(4),
+            weak_foot: self.perm_5star.then_some(5),
+            form: self.apply_form.then_some(self.form_val),
+            heal_and_clear_cards: self.heal_clear_cards,
+            add_birthdate_days: self.perm_rejuv.then_some(5 * 365),
+            positions: (!self.positions.is_empty()).then(|| (self.positions.clone(), self.append_positions)),
+            playstyles: (!self.sel_styles.is_empty() || self.replace_playstyles_mem)
+                .then(|| self.sel_styles.iter().copied().collect()),
+            playstyles_plus: (!self.sel_styles_plus.is_empty() || self.replace_playstyles_mem)
+                .then(|| self.sel_styles_plus.iter().copied().collect()),
+            replace_playstyles: self.replace_playstyles_mem,
+        }
+    }
+
+    fn push_log(&mut self, s: impl Into<SharedString>) {
+        self.log.push(s.into());
+        if self.log.len() > 25 {
+            self.log.remove(0);
+        }
+    }
+
+    fn report(&mut self, r: anyhow::Result<impl Into<SharedString>>) {
+        match r {
+            Ok(m) => self.push_log(m),
+            Err(e) => self.push_log(format!("❌ {e}")),
+        }
+    }
+
+    fn refresh_match_status(&mut self) {
+        if !self.trainer.is_attached() {
+            self.match_status = "未连接".into();
+            self.cam_info = None;
+        } else {
+            self.cam_info = self.trainer.read_camera_stadium_info();
+            if let Some(info) = self.trainer.read_match_info() {
+                self.match_status = info.format_summary().into();
+            } else {
+                self.match_status = "已连接 (等待进入比赛)".into();
+            }
+        }
+    }
+}
+
+// ---------------- UI 小部件 ----------------
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let (bg, fg) = if active { (ACCENT, 0x0b0d10) } else { (BTN, TEXT) };
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_sm()
+        .cursor_pointer()
+        .hover(move |s| if active { s } else { s.bg(rgb(BTN_HOVER)) })
+        .child(label.into())
+}
+
+fn danger_button(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    let (bg, fg) = if active { (DANGER, 0xffffff) } else { (BTN, TEXT) };
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_sm()
+        .cursor_pointer()
+        .hover(move |s| if active { s } else { s.bg(rgb(BTN_HOVER)) })
+        .child(label.into())
+}
+
+fn input_box(id: impl Into<ElementId>, label: &str, value: &str, focused: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .min_w(px(160.))
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(if focused { ACCENT } else { 0x3b4359 }))
+        .text_sm()
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .child(format!("{label}: {value}{}", if focused { "▏" } else { "" }))
+}
+
+fn panel(title: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_lg()
+        .bg(rgb(PANEL))
+        .child(div().text_color(rgb(GOLD)).font_weight(gpui::FontWeight::BOLD).child(title.to_string()))
+}
+
+fn row() -> Div {
+    div().flex().flex_row().flex_wrap().items_center().gap_2()
+}
+
+impl TrainerApp {
+    fn render_match_tab(&self, cx: &mut Context<Self>) -> Div {
+        let frozen = self.trainer.timer_frozen();
+        let stamina = self.trainer.infinite_stamina();
+        let opp_drain = self.trainer.opp_zero_stamina();
+        let no_rules = self.trainer.no_rules_enabled();
+        let team99 = self.trainer.our_team_99();
+        let star5 = self.trainer.our_team_5star_skills();
+        let cur_team_mode = self.trainer.team_mode();
+
+        // 1. 比赛时钟面板
+        let mut speed_row = row().child(div().text_sm().text_color(rgb(DIM)).child("时间流速："));
+        for (i, mult) in [0.25f32, 0.5, 1.0, 2.0, 4.0].into_iter().enumerate() {
+            speed_row = speed_row.child(
+                button(ElementId::NamedInteger("spd".into(), i as u64), format!("{mult}x"), false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_clock_speed(mult);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut jump_row = row()
+            .child(
+                input_box("inp_min", "跳转分钟", &self.jump_min_str, self.active_input == ActiveInput::JumpMin)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.active_input = ActiveInput::JumpMin;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(button("do_jump", "立即跳转", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let m = this.jump_min_str.parse::<u32>().unwrap_or(0);
+                let r = this.trainer.jump_to_minute(m);
+                this.report(r);
+                this.refresh_match_status();
+                cx.notify();
+            })));
+        for (i, preset) in [10u32, 44, 60, 89, 119].into_iter().enumerate() {
+            jump_row = jump_row.child(
+                button(ElementId::NamedInteger("jmp".into(), i as u64), format!("{preset}'"), false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.jump_min_str = preset.to_string();
+                        let r = this.trainer.jump_to_minute(preset);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let clock_panel = panel("⏱ 比赛时间控制")
+            .child(
+                row()
+                    .child(
+                        button(
+                            "timer",
+                            if frozen { "⏸ 比赛时间：已冻结 [F1]" } else { "▶ 冻结比赛时间 [F1]" },
+                            frozen,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_timer_frozen(!frozen).map(|_| {
+                                if frozen { "比赛时间已解冻" } else { "比赛时间已冻结" }
+                            });
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        danger_button("end_half", "⏭ 一键结束当前半场 [F4]", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let r = this.trainer.trigger_half_end();
+                                this.report(r);
+                                this.refresh_match_status();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(speed_row)
+            .child(jump_row);
+
+        // 2. 体力控制面板
+        let mut team_row = row().child(div().text_sm().text_color(rgb(DIM)).child("我方识别模式："));
+        for (mode, label) in [("auto", "自动识别人类"), ("home", "主队"), ("away", "客队"), ("both", "双方")] {
+            team_row = team_row.child(
+                button(SharedString::from(format!("tm_{mode}")), label, cur_team_mode == mode).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.trainer.set_team_mode(mode);
+                        this.refresh_match_status();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        let mut fmul_row = row().child(div().text_sm().text_color(rgb(DIM)).child("全局疲劳消耗倍率："));
+        for (i, (m, lbl)) in [(0.0f32, "0x 无消耗"), (0.25, "0.25x"), (1.0, "1.0x 默认"), (3.0, "3.0x 极速耗尽")]
+            .into_iter()
+            .enumerate()
+        {
+            fmul_row = fmul_row.child(
+                button(ElementId::NamedInteger("fmul".into(), i as u64), lbl, false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_fatigue_multiplier(m);
+                        this.report(r);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        let stamina_panel = panel("⚡ 体力与疲劳控制")
+            .child(
+                row()
+                    .child(
+                        button(
+                            "stamina",
+                            if stamina { "⚡ 我方无限体力：开启 [F2]" } else { "⚡ 我方无限体力 [F2]" },
+                            stamina,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_infinite_stamina(!stamina).map(|_| {
+                                if stamina { "无限体力已关闭" } else { "我方无限体力已开启" }
+                            });
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        danger_button(
+                            "opp_drain",
+                            if opp_drain { "💀 对手全员零体力：开启 [F3]" } else { "💀 对手全员零体力 [F3]" },
+                            opp_drain,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_opp_zero_stamina(!opp_drain).map(|_| {
+                                if opp_drain { "对手零体力已关闭" } else { "对手全员零体力已开启" }
+                            });
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(team_row)
+            .child(fmul_row);
+
+        // 3. 比分 & 裁判 & 局内球员强化面板
+        let score_row = row()
+            .child(div().text_sm().text_color(rgb(DIM)).child("实时比分修改："))
+            .child(button("h_plus", "主队 +1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.adjust_score(0, 1);
+                this.report(r);
+                this.refresh_match_status();
+                cx.notify();
+            })))
+            .child(button("h_minus", "主队 -1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.adjust_score(0, -1);
+                this.report(r);
+                this.refresh_match_status();
+                cx.notify();
+            })))
+            .child(button("a_plus", "客队 +1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.adjust_score(1, 1);
+                this.report(r);
+                this.refresh_match_status();
+                cx.notify();
+            })))
+            .child(button("a_minus", "客队 -1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.adjust_score(1, -1);
+                this.report(r);
+                this.refresh_match_status();
+                cx.notify();
+            })));
+
+        let mut delta_row = row().child(div().text_sm().text_color(rgb(DIM)).child("全员局内属性增量："));
+        for (i, d) in [-20.0f32, 0.0, 15.0, 30.0].into_iter().enumerate() {
+            delta_row = delta_row.child(
+                button(ElementId::NamedInteger("hrd".into(), i as u64), format!("{d:+.0}"), false).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_house_rules_attr_delta(d);
+                        this.report(r);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let boost_panel = panel("🔥 比分 / 裁判规则 / 局内强化")
+            .child(score_row)
+            .child(
+                row()
+                    .child(
+                        button(
+                            "norules",
+                            if no_rules { "🚫 无犯规/无越位/无伤病：开启 [F6]" } else { "🚫 无犯规/无越位/无伤病 [F6]" },
+                            no_rules,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_no_rules(!no_rules);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "team99",
+                            if team99 { "👑 我方全员 99 全属性：开启 [F5]" } else { "👑 我方全员 99 全属性 [F5]" },
+                            team99,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_our_team_99(!team99);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "star5",
+                            if star5 { "⭐ 我方全员 5★ 花式：开启" } else { "⭐ 我方全员 5★ 花式" },
+                            star5,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_our_team_5star_skills(!star5);
+                            this.report(r);
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button("inject_ps", "✨ 局内注入已选 PlayStyles+ 给全队", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                let n: Vec<u32> = this.sel_styles.iter().copied().collect();
+                                let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
+                                let r = this.trainer.apply_playstyles_in_match(&n, &p);
+                                this.report(r);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(delta_row);
+
+        // 4. 进阶玩法 & 娱乐恶搞面板
+        let no_err = self.trainer.no_kick_error;
+        let shot_side = self.trainer.force_shot_side;
+        let no_gk_rush = self.trainer.no_cpu_gk_rush;
+        let pen_line = self.trainer.penalty_overlay;
+        let dis_h = self.trainer.disable_home_goal;
+        let dis_a = self.trainer.disable_away_goal;
+        let gg_h = self.trainer.golden_home;
+        let gg_a = self.trainer.golden_away;
+        let gv_h = self.trainer.home_goal_val;
+        let gv_a = self.trainer.away_goal_val;
+
+        let fun_row1 = row()
+            .child(
+                button(
+                    "no_kerr",
+                    if no_err { "🎯 百发百中(无射传误差)：开启" } else { "🎯 百发百中(无射传误差)" },
+                    no_err,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_disable_kick_error(!no_err);
+                    this.report(r);
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "no_gkrush",
+                    if no_gk_rush { "🧤 禁止CPU门将出击：开启" } else { "🧤 禁止CPU门将出击" },
+                    no_gk_rush,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_disable_cpu_gk_rush(!no_gk_rush);
+                    this.report(r);
+                    cx.notify();
+                })),
+            )
+            .child(
+                button(
+                    "pen_ov",
+                    if pen_line { "📐 点球常驻辅助线：开启" } else { "📐 点球常驻辅助线" },
+                    pen_line,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_penalty_overlay(!pen_line);
+                    this.report(r);
+                    cx.notify();
+                })),
+            );
+
+        let shot_side_row = row()
+            .child(div().text_sm().text_color(rgb(DIM)).child("强制射门锁死角："))
+            .child(button("ss_0", "关闭", shot_side == 0).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.set_force_shot_side(0);
+                this.report(r);
+                cx.notify();
+            })))
+            .child(button("ss_1", "⬅ 锁左死角", shot_side == 1).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.set_force_shot_side(1);
+                this.report(r);
+                cx.notify();
+            })))
+            .child(button("ss_2", "➡ 锁右死角", shot_side == 2).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                let r = this.trainer.set_force_shot_side(2);
+                this.report(r);
+                cx.notify();
+            })));
+
+        let goal_rules_row = row()
+            .child(div().text_sm().text_color(rgb(DIM)).child("球门封锁 & 金球制胜："))
+            .child(danger_button("dg_h", if dis_h { "🧱 封死主队进球：开" } else { "🧱 封死主队进球" }, dis_h).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_disabled_goals(!dis_h, dis_a);
+                    this.report(r);
+                    cx.notify();
+                }),
+            ))
+            .child(danger_button("dg_a", if dis_a { "🧱 封死客队进球：开" } else { "🧱 封死客队进球" }, dis_a).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_disabled_goals(dis_h, !dis_a);
+                    this.report(r);
+                    cx.notify();
+                }),
+            ))
+            .child(button("gg_h", if gg_h { "🥇 主队金球制胜：开" } else { "🥇 主队金球制胜" }, gg_h).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_golden_goal(!gg_h, gg_a);
+                    this.report(r);
+                    cx.notify();
+                }),
+            ))
+            .child(button("gg_a", if gg_a { "🥇 客队金球制胜：开" } else { "🥇 客队金球制胜" }, gg_a).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_golden_goal(gg_h, !gg_a);
+                    this.report(r);
+                    cx.notify();
+                }),
+            ));
+
+        let mut gval_row = row().child(div().text_sm().text_color(rgb(DIM)).child("进球倍数 (一球顶N球)：主队"));
+        for (i, v) in [1i32, 2, 3, 5, 10].into_iter().enumerate() {
+            gval_row = gval_row.child(
+                button(ElementId::NamedInteger("gvh".into(), i as u64), format!("{v}x"), gv_h == v).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_goal_value(v, this.trainer.away_goal_val);
+                        this.report(r);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        gval_row = gval_row.child(div().text_sm().text_color(rgb(DIM)).child(" | 客队"));
+        for (i, v) in [1i32, 2, 3, 5, 10].into_iter().enumerate() {
+            gval_row = gval_row.child(
+                button(ElementId::NamedInteger("gva".into(), i as u64), format!("{v}x"), gv_a == v).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_goal_value(this.trainer.home_goal_val, v);
+                        this.report(r);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let cur_diff = self.cam_info.as_ref().map(|c| c.cpu_difficulty).unwrap_or(-1);
+        let mut diff_row = row().child(div().text_sm().text_color(rgb(DIM)).child("局内实时 CPU 难度："));
+        for &(lvl, name, _) in DIFFICULTY_LEVELS {
+            diff_row = diff_row.child(
+                button(ElementId::NamedInteger("dif".into(), lvl as u64), name, cur_diff == lvl).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_cpu_difficulty(lvl);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        let fun_panel = panel("🎮 进阶玩法 & 娱乐恶搞 (射门/球门/金球/多倍得分/实时难度)")
+            .child(fun_row1)
+            .child(shot_side_row)
+            .child(goal_rules_row)
+            .child(gval_row)
+            .child(diff_row);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(clock_panel)
+            .child(stamina_panel)
+            .child(boost_panel)
+            .child(fun_panel)
+    }
+
+    fn render_camera_tab(&self, cx: &mut Context<Self>) -> Div {
+        let info_line = match &self.cam_info {
+            Some(c) => format!(
+                "当前镜头: {} | 过渡: {:.2}s | 注视点覆盖: {} ({:.1}, {:.1}, {:.1}) | 球场ID: {} | 半场: {}分钟",
+                c.camera_name,
+                c.transition_speed,
+                if c.lookat_active { "开启" } else { "关闭" },
+                c.lookat_pos[0],
+                c.lookat_pos[1],
+                c.lookat_pos[2],
+                c.stadium_id,
+                c.half_length_min,
+            ),
+            None => "未在比赛中 (进入球场后自动读取实时镜头与球场信息)".into(),
+        };
+
+        let mut trans_row = row().child(div().text_sm().text_color(rgb(DIM)).child("镜头切换平滑时长："));
+        for (i, (sec, lbl)) in [
+            (0.0f32, "0.0s 瞬切"),
+            (0.5, "0.5s 快速"),
+            (1.0, "1.0s 默认"),
+            (2.5, "2.5s 电影平滑"),
+            (5.0, "5.0s 超慢镜"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            trans_row = trans_row.child(
+                button(ElementId::NamedInteger("ctrn".into(), i as u64), lbl, (self.cam_trans_sec - sec).abs() < 0.05)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.cam_trans_sec = sec;
+                        let r = this.trainer.set_camera_transition_speed(sec);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let lookat_presets: &[(&str, Option<[f32; 3]>)] = &[
+            ("🔄 恢复默认跟球", None),
+            ("🏟 中圈全景 (0, 10, 0)", Some([0.0, 10.0, 0.0])),
+            ("🥅 左侧禁区 (-140, 6, 0)", Some([-140.0, 6.0, 0.0])),
+            ("🥅 右侧禁区 (140, 6, 0)", Some([140.0, 6.0, 0.0])),
+            ("🚩 场边低机位 (0, 2, 100)", Some([0.0, 2.0, 100.0])),
+        ];
+        let mut lookat_row = row().child(div().text_sm().text_color(rgb(DIM)).child("导演自由注视点 (内存直改)："));
+        for (i, &(lbl, pos)) in lookat_presets.iter().enumerate() {
+            lookat_row = lookat_row.child(
+                button(ElementId::NamedInteger("lkp".into(), i as u64), lbl, false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        if let Some(p) = pos {
+                            this.lookat_pos = p;
+                        }
+                        let r = this.trainer.set_camera_lookat(pos);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        let nudge_row = row()
+            .child(div().text_sm().text_color(rgb(DIM)).child(format!(
+                "当前注视坐标: X={:.0} Y={:.0} Z={:.0}",
+                self.lookat_pos[0], self.lookat_pos[1], self.lookat_pos[2]
+            )))
+            .child(button("nx_m", "X -20", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[0] -= 20.0;
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })))
+            .child(button("nx_p", "X +20", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[0] += 20.0;
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })))
+            .child(button("ny_m", "高度 -5", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[1] = (t.lookat_pos[1] - 5.0).max(0.0);
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })))
+            .child(button("ny_p", "高度 +5", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[1] += 5.0;
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })))
+            .child(button("nz_m", "Z -20", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[2] -= 20.0;
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })))
+            .child(button("nz_p", "Z +20", false).on_click(cx.listener(|t, _, _, cx| {
+                t.lookat_pos[2] += 20.0;
+                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
+                t.report(r);
+                cx.notify();
+            })));
+
+        panel("🎥 实时镜头与球场控制 (纯内存直改 CameraSystem + MatchData)")
+            .child(div().text_sm().text_color(rgb(TEXT)).child(info_line))
+            .child(trans_row)
+            .child(lookat_row)
+            .child(nudge_row)
+    }
+
+    fn render_browser_tab(&self, cx: &mut Context<Self>) -> Div {
+        let stats = match &self.catalog {
+            Some(cat) => {
+                let cm = match &cat.career_team {
+                    Some((tid, name)) => format!(" | 当前生涯球队: {name} (ID {tid})"),
+                    None => String::new(),
+                };
+                format!(
+                    "已加载 {} 名球员 (共 {} 张 TDB 表){} | 当前匹配 {} 条",
+                    cat.players.len(),
+                    cat.total_tables,
+                    cm,
+                    self.search_results.len()
+                )
+            }
+            None => "尚未加载内存球员库 — 连接 FC27.exe 后点击下方按钮加载 (约 0.3 秒)".into(),
+        };
+
+        let top_row = row()
+            .child(button("load_tdb", "🔄 从 FC27.exe 内存加载/刷新球员库", true).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.catalog = None;
+                    this.ensure_catalog_loaded();
+                    cx.notify();
+                },
+            )))
+            .child(
+                input_box(
+                    "inp_search",
+                    "搜索姓名/球队/ID",
+                    if self.search_query.is_empty() { "(点击输入)" } else { &self.search_query },
+                    self.active_input == ActiveInput::PlayerSearch,
+                )
+                .min_w(px(280.))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.active_input = ActiveInput::PlayerSearch;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                button("flt_cm", "⭐ 只看我方生涯球队", self.only_career_team).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.only_career_team = !this.only_career_team;
+                        this.run_catalog_search();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(button("clr_srch", "清空", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.search_query.clear();
+                this.only_career_team = false;
+                this.run_catalog_search();
+                cx.notify();
+            })));
+
+        let mut list = div().flex().flex_col().gap_1();
+        if let Some(ref cat) = self.catalog {
+            for &idx in &self.search_results {
+                let pl = &cat.players[idx];
+                let pid = pl.player_id;
+                let pos_str: String = pl
+                    .positions
+                    .iter()
+                    .take(4)
+                    .map(|&p| position_name(p))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let ps_cnt = pl.playstyle_bits().len();
+                let psp_cnt = pl.playstyle_plus_bits().len();
+                let inj_tag = if pl.injury > 0 { " [伤]" } else { "" };
+                let summary = format!(
+                    "[{:02}/{:02}] {}{}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  ID:{}",
+                    pl.overall,
+                    pl.potential,
+                    pl.name,
+                    inj_tag,
+                    pl.team_name,
+                    if pos_str.is_empty() { "-" } else { &pos_str },
+                    pl.skill_moves + 1,
+                    pl.weak_foot,
+                    pl.form,
+                    ps_cnt,
+                    psp_cnt,
+                    pid
+                );
+                let item = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(CARD))
+                    .child(div().text_sm().text_color(rgb(TEXT)).child(summary))
+                    .child(
+                        row()
+                            .child(
+                                button(ElementId::NamedInteger("edpl".into(), pid as u64), "编辑", true).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.load_player_into_editor(idx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button(ElementId::NamedInteger("maxpl".into(), pid as u64), "⚡一键99+双5★", false)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        let patch = DirectPlayerWrite {
+                                            overall: Some(99),
+                                            potential: Some(99),
+                                            all_attrs_99: true,
+                                            skill_moves: Some(4),
+                                            weak_foot: Some(5),
+                                            form: Some(5),
+                                            heal_and_clear_cards: true,
+                                            ..Default::default()
+                                        };
+                                        let res = match this.catalog.as_mut() {
+                                            Some(c) => this.trainer.write_tdb_player(c, pid, &patch),
+                                            None => Err(anyhow::anyhow!("请先加载内存球员库")),
+                                        };
+                                        this.report(res);
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                list = list.child(item);
+            }
+        }
+
+        panel("🔍 内置全内存 TDB 球员数据库浏览器 (零依赖直读/直改 FC27 内存)")
+            .child(div().text_sm().text_color(rgb(DIM)).child(stats))
+            .child(top_row)
+            .child(list)
+    }
+
+    fn render_player_tab(&self, cx: &mut Context<Self>) -> Div {
+        let id_row = row()
+            .child(
+                input_box("inp_pid", "球员ID", &self.player_id_str, self.active_input == ActiveInput::PlayerId)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.active_input = ActiveInput::PlayerId;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(button("paste_pid", "📋 粘贴 ID", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let text = cx.read_from_clipboard().and_then(|c| c.text());
+                    match text.and_then(|t| t.trim().parse::<u32>().ok()) {
+                        Some(id) => this.player_id_str = id.to_string(),
+                        None => this.push_log("❌ 剪贴板中不是有效的球员ID"),
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(div().text_sm().text_color(rgb(ACCENT)).child(self.selected_player_label.clone()));
+
+        // PlayStyles 分类
+        let mut cat_row = row();
+        for cat in ["全部", "射门", "传球", "防守", "控球", "身体", "门将", "生涯"] {
+            let active = self.active_category.as_ref() == cat;
+            cat_row = cat_row.child(
+                button(SharedString::from(format!("cat_{cat}")), cat, active).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.active_category = cat.into();
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+
+        let mut styles_row = row();
+        for d in self.styles.clone() {
+            if self.active_category.as_ref() != "全部" && d.category != self.active_category.as_ref() {
+                continue;
+            }
+            let bit = d.bit;
+            let normal = self.sel_styles.contains(&bit);
+            let plus = self.sel_styles_plus.contains(&bit);
+            let label = if plus { format!("★ {}+", d.name) } else { d.name.clone() };
+            let mut b = button(ElementId::NamedInteger("ps".into(), bit as u64), label, normal || plus);
+            if plus {
+                b = b.bg(rgb(GOLD));
+            }
+            styles_row = styles_row.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.sel_styles_plus.remove(&bit) {
+                } else if this.sel_styles.remove(&bit) {
+                    this.sel_styles_plus.insert(bit);
+                } else {
+                    this.sel_styles.insert(bit);
+                }
+                cx.notify();
+            })));
+        }
+
+        // 位置
+        let max_pos = self.trainer.cfg.database.position_fields.len().max(4);
+        let pos_mode_row = row()
+            .child(div().text_sm().text_color(rgb(DIM)).child(format!("可用位置 (最多 {max_pos} 个)：")))
+            .child(button("pos_app", "追加到空槽位 (保留原位置)", self.append_positions).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.append_positions = true;
+                    cx.notify();
+                },
+            )))
+            .child(button("pos_ovr", "覆盖全部位置", !self.append_positions).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.append_positions = false;
+                    cx.notify();
+                },
+            )));
+
+        let mut pos_row = row();
+        for &(name, id) in POSITIONS {
+            let idx = self.positions.iter().position(|p| *p == id);
+            let label = match idx {
+                Some(0) if !self.append_positions => format!("{name} (主)"),
+                Some(i) => format!("{name} ({})", i + 1),
+                None => name.to_string(),
+            };
+            pos_row = pos_row.child(
+                button(ElementId::NamedInteger("pos".into(), id as u64), label, idx.is_some()).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(i) = this.positions.iter().position(|p| *p == id) {
+                            this.positions.remove(i);
+                        } else if this.positions.len() < max_pos {
+                            this.positions.push(id);
+                        } else {
+                            this.push_log(format!("最多选择 {max_pos} 个位置"));
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        // 状态 Form (teamplayerlinks.form 0..5) + 伤病/红黄牌
+        let mut form_row = row()
+            .child(
+                button("fm_en", if self.apply_form { "☑ 修改状态 Form" } else { "☐ 修改状态 Form" }, self.apply_form)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.apply_form = !this.apply_form;
+                        cx.notify();
+                    })),
+            );
+        for (v, lbl) in [(0, "0 极差"), (1, "1 差"), (2, "2 偏低"), (3, "3 正常"), (4, "4 良好"), (5, "5 火热")] {
+            form_row = form_row.child(
+                button(ElementId::NamedInteger("fmv".into(), v as u64), lbl, self.form_val == v).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.form_val = v;
+                        this.apply_form = true;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        form_row = form_row.child(
+            button("heal_pl", "🏥 治愈伤病 + 清红黄牌", self.heal_clear_cards).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.heal_clear_cards = !this.heal_clear_cards;
+                    cx.notify();
+                },
+            )),
+        );
+
+        let extra_row = row()
+            .child(button("p5s", "永久 5★花式+5★逆足", self.perm_5star).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_5star = !this.perm_5star; cx.notify(); },
+            )))
+            .child(button("ppot", "潜力 99", self.perm_pot99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_pot99 = !this.perm_pot99; cx.notify(); },
+            )))
+            .child(button("povr", "总评 99", self.perm_ovr99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_ovr99 = !this.perm_ovr99; cx.notify(); },
+            )))
+            .child(button("pall99", "全部 34 项能力 99", self.perm_all99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_all99 = !this.perm_all99; cx.notify(); },
+            )))
+            .child(button("prej", "返老还童 (-5岁)", self.perm_rejuv).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| { this.perm_rejuv = !this.perm_rejuv; cx.notify(); },
+            )))
+            .child(
+                button(
+                    "rep_ps",
+                    if self.replace_playstyles_mem { "风格写入：完全覆盖" } else { "风格写入：追加保留原风格" },
+                    self.replace_playstyles_mem,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.replace_playstyles_mem = !this.replace_playstyles_mem;
+                    cx.notify();
+                })),
+            );
+
+        let actions = row()
+            .child(button("write_tdb_mem", "🔥 直接写入游戏内存 TDB (立即生效)", true).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let pid = this.player_id();
+                    if pid == 0 {
+                        this.push_log("❌ 请先输入或在「内存球员库」中选择球员");
+                    } else if this.ensure_catalog_loaded() {
+                        let patch = this.build_direct_write();
+                        let res = match this.catalog.as_mut() {
+                            Some(cat) => this.trainer.write_tdb_player(cat, pid, &patch),
+                            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+                        };
+                        this.report(res);
+                    }
+                    cx.notify();
+                },
+            )))
+            .child(button("inject_ps2", "⚡ 局内实时注入我方场上全员", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let n: Vec<u32> = this.sel_styles.iter().copied().collect();
+                    let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
+                    let r = this.trainer.apply_playstyles_in_match(&n, &p);
+                    this.report(r);
+                    cx.notify();
+                },
+            )))
+            .child(button("clr_pl", "清空勾选", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.sel_styles.clear();
+                this.sel_styles_plus.clear();
+                this.positions.clear();
+                this.apply_form = false;
+                this.heal_clear_cards = false;
+                this.perm_5star = false;
+                this.perm_pot99 = false;
+                this.perm_ovr99 = false;
+                this.perm_all99 = false;
+                this.perm_rejuv = false;
+                cx.notify();
+            })));
+
+        let selected_count = self.sel_styles.len() + self.sel_styles_plus.len();
+        panel("👤 球员纯内存直改 (41项 PlayStyles+ / 位置1~7 / 状态Form / 34项能力 / 伤病)")
+            .child(id_row)
+            .child(div().text_sm().text_color(rgb(DIM)).child(format!(
+                "比赛风格 PlayStyles (已选 {selected_count} 个) — 点击循环：普通 → ★PlayStyle+ → 取消"
+            )))
+            .child(cat_row)
+            .child(styles_row)
+            .child(pos_mode_row)
+            .child(pos_row)
+            .child(form_row)
+            .child(div().text_sm().text_color(rgb(DIM)).child("永久能力与特性选项："))
+            .child(extra_row)
+            .child(actions)
+    }
+
+    fn render_career_tab(&self, cx: &mut Context<Self>) -> Div {
+        let cm_status = match &self.catalog {
+            Some(cat) => match &cat.career_team {
+                Some((tid, name)) => format!(
+                    "已自动识别当前生涯球队: {name} (ID {tid}) | 青训学院: {} 人",
+                    cat.youth_player_ids.len()
+                ),
+                None => "内存库已加载，但未检测到生涯存档球队 (请先加载进入生涯模式存档后点刷新)".into(),
+            },
+            None => "尚未加载内存库 — 点击下方执行按钮将自动从 FC27.exe 内存读取当前生涯存档".into(),
+        };
+
+        let c = &self.career;
+        let squad_row = row()
+            .child(button("cm_fm", "💯 全队状态火热(Form=5) + 治愈伤病 + 清红黄牌", c.team_max_form_and_heal).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.career.team_max_form_and_heal = !this.career.team_max_form_and_heal;
+                    cx.notify();
+                }),
+            ))
+            .child(button("cm_age", "🛡 全队老将防衰退 (年轻5岁+锁潜力)", c.team_anti_aging).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_anti_aging = !this.career.team_anti_aging;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_5s", "⭐ 全队 5★花式+5★逆足", c.team_5star_all).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_5star_all = !this.career.team_5star_all;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_pot", "🚀 全队潜力拉满 99", c.team_potential_99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_potential_99 = !this.career.team_potential_99;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_all99", "👑 全队总评 + 34项能力全 99", c.team_all_99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_all_99 = !this.career.team_all_99;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_ps", "✨ 全队批量赋予已选 PlayStyles+", c.team_apply_playstyles).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.team_apply_playstyles = !this.career.team_apply_playstyles;
+                    cx.notify();
+                },
+            )));
+
+        let club_row = row()
+            .child(button("cm_yth", "🌱 青训学院全员潜力 99 (无衰减)", c.youth_potential_99).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.youth_potential_99 = !this.career.youth_potential_99;
+                    cx.notify();
+                },
+            )))
+            .child(button("cm_club", "🏛 俱乐部估值 / 盈利 / 青训评级拉满", c.boost_club_rating).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.career.boost_club_rating = !this.career.boost_club_rating;
+                    cx.notify();
+                },
+            )));
+
+        let action_row = row()
+            .child(button("run_cm_mem", "🔥 直接写入游戏内存 (立即生效，修改后保存存档即可永久保留)", true).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.ensure_catalog_loaded() {
+                        let batch = this.career.clone();
+                        let ps: Vec<u32> = this.sel_styles.iter().copied().collect();
+                        let psp: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
+                        let res = match this.catalog.as_mut() {
+                            Some(cat) => this.trainer.write_career_batch(cat, &batch, &ps, &psp),
+                            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+                        };
+                        this.report(res);
+                    }
+                    cx.notify();
+                }),
+            ))
+            .child(button("reload_cm", "🔄 重新扫描生涯存档", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.catalog = None;
+                    this.ensure_catalog_loaded();
+                    cx.notify();
+                },
+            )));
+
+        panel("🏆 生涯模式纯内存一键增强 (自动识别我方球队与青训，零 Live Editor 依赖)")
+            .child(div().text_sm().text_color(rgb(ACCENT)).child(cm_status))
+            .child(div().text_sm().text_color(rgb(DIM)).child("我方全队批量直改："))
+            .child(squad_row)
+            .child(div().text_sm().text_color(rgb(DIM)).child("青训学院 & 俱乐部直改："))
+            .child(club_row)
+            .child(action_row)
+    }
+
+    fn render_log_tab(&self, cx: &mut Context<Self>) -> Div {
+        let hk_panel = panel("⌨ 游戏内全局快捷键 (不用切出游戏，带提示音)").child(
+            row()
+                .child(
+                    button(
+                        "hk_toggle",
+                        if self.hotkeys_enabled { "● 全局热键：已启用" } else { "○ 全局热键：已停用" },
+                        self.hotkeys_enabled,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.hotkeys_enabled = !this.hotkeys_enabled;
+                        cx.notify();
+                    })),
+                )
+                .child(div().text_sm().text_color(rgb(TEXT)).child(
+                    "F1 冻结/解冻时间 | F2 我方无限体力 | F3 对手零体力 | F4 一键半场 | F5 我方99属性 | F6 无犯规无伤病",
+                )),
+        );
+
+        let mut log_panel = panel("📝 实时操作日志");
+        for l in self.log.iter().rev() {
+            log_panel = log_panel.child(div().text_xs().text_color(rgb(DIM)).child(l.clone()));
+        }
+
+        div().flex().flex_col().gap_3().child(hk_panel).child(log_panel)
+    }
+}
+
+impl Render for TrainerApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let attached = self.trainer.is_attached();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(CARD))
+            .child(
+                row()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(ACCENT))
+                            .child("FC 27 独立修改器"),
+                    )
+                    .child(
+                        button("attach", if attached { "重新连接" } else { "连接 FC27.exe" }, !attached).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                let r = this.trainer.attach();
+                                this.report(r);
+                                this.refresh_match_status();
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(button("refresh", "刷新", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.refresh_match_status();
+                        cx.notify();
+                    })))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(if attached { ACCENT } else { DIM }))
+                            .child(if attached { "● 已连接" } else { "○ 未连接" }),
+                    ),
+            )
+            .child(div().text_sm().text_color(rgb(TEXT)).child(self.match_status.clone()));
+
+        let tabs = row()
+            .child(button("tab_m", "⚽ 比赛控制", self.tab == Tab::Match).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Match;
+                cx.notify();
+            })))
+            .child(button("tab_cam", "🎥 镜头与球场", self.tab == Tab::Camera).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Camera;
+                t.refresh_match_status();
+                cx.notify();
+            })))
+            .child(button("tab_db", "🔍 内存球员库", self.tab == Tab::Browser).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Browser;
+                cx.notify();
+            })))
+            .child(button("tab_p", "👤 球员编辑", self.tab == Tab::Player).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Player;
+                cx.notify();
+            })))
+            .child(button("tab_c", "🏆 生涯模式", self.tab == Tab::Career).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Career;
+                cx.notify();
+            })))
+            .child(button("tab_l", "⌨ 热键 / 日志", self.tab == Tab::Log).on_click(cx.listener(|t, _, _, cx| {
+                t.tab = Tab::Log;
+                cx.notify();
+            })));
+
+        let body = match self.tab {
+            Tab::Match => self.render_match_tab(cx),
+            Tab::Camera => self.render_camera_tab(cx),
+            Tab::Browser => self.render_browser_tab(cx),
+            Tab::Player => self.render_player_tab(cx),
+            Tab::Career => self.render_career_tab(cx),
+            Tab::Log => self.render_log_tab(cx),
+        };
+
+        let latest = self.log.last().cloned().unwrap_or_default();
+        let footer = div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(CARD))
+            .text_xs()
+            .text_color(rgb(DIM))
+            .child(format!("最新日志：{latest}"));
+
+        div()
+            .id("root")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(header)
+            .child(tabs)
+            .child(body)
+            .child(footer)
+    }
+}
+
+fn load_config() -> Config {
+    let mut candidates = vec![std::path::PathBuf::from("trainer.toml")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("trainer.toml"));
+        }
+    }
+    for p in &candidates {
+        match Config::load(p) {
+            Ok(c) => return c,
+            Err(e) if p.exists() => panic!("配置文件 {} 解析失败: {e}", p.display()),
+            Err(_) => {}
+        }
+    }
+    panic!("找不到 trainer.toml，请放在程序同目录下");
+}
+
+fn run_scan(cfg: &Config, a: &[String]) -> anyhow::Result<()> {
+    use scanner::*;
+    let p = process::GameProcess::attach(&cfg.process_name, &cfg.module_name)?;
+    let num = |i: usize| -> anyhow::Result<f64> { Ok(a.get(i).ok_or_else(|| anyhow::anyhow!("缺少参数"))?.parse()?) };
+    let addr = |i: usize| -> anyhow::Result<usize> {
+        let s = a.get(i).ok_or_else(|| anyhow::anyhow!("缺少地址"))?;
+        Ok(usize::from_str_radix(s.trim_start_matches("0x"), 16)?)
+    };
+    match a.first().map(|s| s.as_str()) {
+        Some("new") => {
+            let t = std::time::Instant::now();
+            let st = first_scan(&p, VType::parse(&a[1])?, num(2)?, num(3)?)?;
+            println!("用时 {:?}", t.elapsed());
+            show(&p, &st, 30);
+            st.save()?;
+        }
+        Some("next") => {
+            let mut st = ScanState::load()?;
+            let f = match a.get(1).map(|s| s.as_str()) {
+                Some("range") => Filter::Range(num(2)?, num(3)?),
+                Some("changed") => Filter::Changed,
+                Some("unchanged") => Filter::Unchanged,
+                Some("increased") => Filter::Increased,
+                Some("decreased") => Filter::Decreased,
+                Some("ratio") => Filter::Ratio(num(2)?, num(3)?, num(4)?),
+                _ => anyhow::bail!("未知过滤器"),
+            };
+            next_scan(&p, &mut st, f);
+            show(&p, &st, 30);
+            st.save()?;
+        }
+        Some("show") => show(&p, &ScanState::load()?, a.get(1).and_then(|s| s.parse().ok()).unwrap_or(50)),
+        Some("hist") => ratio_hist(&p, &ScanState::load()?, num(1)?),
+        Some("whatwrites") => {
+            let at = addr(1)?;
+            let len = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(4u8);
+            let secs = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(3u64);
+            let hits = debugwatch::find_writers(&p, at, len, secs)?;
+            for (rip, h) in &hits {
+                let rip = *rip as usize;
+                let rel = if rip >= p.module_base && rip < p.module_base + p.module_size {
+                    format!("FC27.exe+{:#X}", rip - p.module_base)
+                } else {
+                    "模块外".into()
+                };
+                println!("RIP={rip:#X} ({rel}) 命中 {} 次  {}", h.count, h.regs);
+            }
+        }
+        Some("read") => {
+            let at = addr(2)?;
+            match VType::parse(&a[1])? {
+                VType::F32 => println!("{}", p.read::<f32>(at)?),
+                VType::I32 => println!("{}", p.read::<i32>(at)?),
+                VType::F64 => println!("{}", p.read::<f64>(at)?),
+            }
+        }
+        Some("write") => {
+            let at = addr(2)?;
+            let v = num(3)?;
+            match VType::parse(&a[1])? {
+                VType::F32 => p.write::<f32>(at, v as f32)?,
+                VType::I32 => p.write::<i32>(at, v as i32)?,
+                VType::F64 => p.write::<f64>(at, v)?,
+            }
+            println!("已写入");
+        }
+        _ => anyhow::bail!("用法: scan new|next|show|read|write"),
+    }
+    Ok(())
+}
+
+fn run_diag(cfg: Config) {
+    println!("== FC27 独立修改器 v0.3 诊断 ==");
+    let p = match process::GameProcess::attach(&cfg.process_name, &cfg.module_name) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("[连接] 失败: {e}");
+            return;
+        }
+    };
+    println!(
+        "[连接] PID={} 基址={:#X} 大小={:#X} ({} MB)",
+        p.pid,
+        p.module_base,
+        p.module_size,
+        p.module_size >> 20
+    );
+    let t = std::time::Instant::now();
+    match p.aob_scan(&cfg.freeze_timer.signature) {
+        Ok(a) => {
+            let patch_addr = (a as i64 + cfg.freeze_timer.offset) as usize;
+            let cur: u8 = p.read(patch_addr).unwrap_or(0);
+            println!(
+                "[冻结时间 AOB] 找到 @ {:#X} (FC27.exe+{:#X}), 当前字节={:#04X} (用时 {:?})",
+                patch_addr,
+                patch_addr - p.module_base,
+                cur,
+                t.elapsed()
+            );
+        }
+        Err(e) => println!("[冻结时间 AOB] {e}"),
+    }
+    let gp_addr = trainer::resolve_gameplay_ptr(&p, &cfg);
+    println!(
+        "[g_Gameplay] 指针位于 {gp_addr:#X} (FC27.exe+{:#X})",
+        gp_addr.saturating_sub(p.module_base)
+    );
+    match trainer::read_match_info_raw(&p, gp_addr, &cfg.stamina, &cfg.stamina.team_mode) {
+        Some(info) => println!("[比赛状态] {}", info.format_summary()),
+        None => println!("[比赛状态] 无法读取 (未进入比赛)"),
+    }
+    let db_addr = tdb::resolve_fifa_db_ptr(&p, &cfg);
+    println!(
+        "[g_FifaDatabase] 指针位于 {db_addr:#X} (FC27.exe+{:#X})",
+        db_addr.saturating_sub(p.module_base)
+    );
+    let t2 = std::time::Instant::now();
+    match tdb::PlayerCatalog::load(&p, &cfg) {
+        Ok(cat) => {
+            println!(
+                "[内存 TDB] 成功！共 {} 张表, 加载 {} 名球员, 青训 {} 人 (用时 {:?})",
+                cat.total_tables,
+                cat.players.len(),
+                cat.youth_player_ids.len(),
+                t2.elapsed()
+            );
+            if let Some((tid, ref name)) = cat.career_team {
+                println!("[生涯球队] {name} (ID={tid})");
+            }
+            for pl in cat.players.iter().take(5) {
+                println!(
+                    "  OVR={:2} POT={:2} Form={}/5 | {:24} | {:16} | ID={}",
+                    pl.overall, pl.potential, pl.form, pl.name, pl.team_name, pl.player_id
+                );
+            }
+        }
+        Err(e) => println!("[内存 TDB] {e}"),
+    }
+}
+
+fn main() {
+    let cfg = load_config();
+    if std::env::args().any(|a| a == "--diag") {
+        run_diag(cfg);
+        return;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("scan") {
+        if let Err(e) = run_scan(&cfg, &args[1..]) {
+            println!("错误: {e}");
+        }
+        return;
+    }
+    gpui_platform::application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1100.), px(820.)), cx);
+        cx.open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            |_, cx| cx.new(|cx| TrainerApp::new(cfg, cx)),
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}

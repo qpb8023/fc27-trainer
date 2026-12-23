@@ -1,0 +1,51 @@
+# =====================================================================
+# EA SPORTS FC 27 独立单机修改器配置 (v27.0.9383086 全量静态逆向验证)
+# 零外部依赖：无需 Live Editor，全部基于纯内存直读/直改
+# =====================================================================
+
+process_name = "FC27.exe"
+module_name  = "FC27.exe"
+
+[gameplay]
+# lxGetHalfType 中的全局 g_Gameplay 指针引用 (自动重定位 + 静态回退)
+signature       = "48 8B 05 ?? ?? ?? ?? 4C 8B 41 10 48 8B 50 58 48 63 42 4C 49 89 00 B8 01 00 00 00 41 C7 40 08 13"
+fallback_offset = 0xD38BEF0
+
+[database]
+# GetFifaDatabase (FC27.exe+0xAF24C4) 中的全局 g_FifaDatabase 指针 (主菜单亦支持 ServiceLocator 直查)
+signature             = "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 75 2F 48 8B 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? BA D0 32 E9 0A"
+rip_offset            = 4
+fallback_offset       = 0xD8F1FB0
+players_table         = "players"
+playstyle_field       = "trait1"
+playstyle_field2      = "trait2"
+playstyle_plus_field  = "icontrait1"
+playstyle_plus_field2 = "icontrait2"
+position_fields       = [
+    "preferredposition1",
+    "preferredposition2",
+    "preferredposition3",
+    "preferredposition4",
+    "preferredposition5",
+    "preferredposition6",
+    "preferredposition7",
+]
+
+[freeze_timer]
+# MatchClock::Update (FC27.exe+0x1447D07): 将 `je return` (74 CA) 改为 `jmp return` (EB CA)
+signature   = "83 F8 02 74 CA C5 FA 10 43 70 83 F8 01 75 05 C5 FA 59 43 40 C5 CA 59 C8 C5 F2 58 43 24 45 33 DB C5 FA 11 43 24"
+offset      = 3
+patch_bytes = "EB"
+
+[stamina]
+# team_mode: "auto" (自动识别人类我方) | "home" | "away" | "both"
+team_mode           = "auto"
+player_list_offset  = 0x1110
+team_list_stride    = 0x1B8
+teams_array_offset  = 0x10
+team_users_offset   = 0x17C0
+player_fatigue_off  = 0x28
+player_clock_off    = 0xF8
+long_fatigue_off    = 0x64
+short_fatigue_off   = 0x68
+interval_ms         = 50

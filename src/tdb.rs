@@ -1,0 +1,1127 @@
+//! 内置全内存 TDB 数据库直读 & 直改引擎 (FC27.exe v27.0.9383086 完整逆向，零 Live Editor 依赖)
+//!
+//! 链路 (全部已通过静态反汇编 + 实机验证):
+//!   ServiceLocator (0xC3B6408 -> 哈希表 key=0x0AE932D0 -> [svc-8]+0x20) / g_FifaDatabase (+0xD8F1FB0)
+//!     -> +0x08: tdb_db
+//!       -> +0x10: tdb_storage (linked list head @ +0x10, next @ +0x08, table_id @ +0x40)
+//!       -> +0x30: TableEntry[num_tables] (stride 0x68, num_tables @ +0x38)
+//!         -> +0x10: u32 table_name_hash (IEEE CRC32 of `b & 0xDF`, init 0, no final XOR @ 0xAEFC7C)
+//!         -> +0x14: i32 table_id
+//!         -> +0x28: TDBRawTable* (cached; fallback: walk tdb_storage+0x10)
+//!         -> +0x30: FieldDesc[num_fields] (stride 0x50, num_fields: u8 @ +0x38)
+//!       -> TDBRawTable:
+//!         -> +0x30: u64 record_buffer_ptr
+//!         -> +0x38: u64 huffman_pool_ptr (EA 字节级 Huffman 字符串池)
+//!         -> +0x44: u32 record_size_bytes
+//!         -> +0x50: u32 huffman_pool_size
+//!         -> +0x7C: u16 total_records
+//!         -> +0x82: u8  num_raw_fields
+//!         -> +0x84 + field_idx * 0x10: col_type (u32), bit_offset (u32), ..., bit_depth (u32 @ +0x0C)
+
+use crate::config::{Config, ALL_34_PLAYER_ATTRS};
+use crate::process::GameProcess;
+use anyhow::{anyhow, bail, Result};
+use std::collections::{HashMap, HashSet};
+
+/// 标准 IEEE CRC32 (0xEDB88320)，FC27.exe 0xAEFC7C 精确实现：
+/// init = 0, 无最终取反，每字节先 `b & 0xDF` 再查表
+pub fn tdb_hash(name: &str) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let tbl = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 0..256u32 {
+            let mut c = i;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            t[i as usize] = c;
+        }
+        t
+    });
+    let mut crc = 0u32;
+    for &b in name.as_bytes() {
+        let idx = ((crc ^ ((b & 0xDF) as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ tbl[idx];
+    }
+    crc
+}
+
+fn is_valid_ptr(v: u64) -> bool {
+    v >= 0x10000 && v < 0x0000_7FFF_FFFF_0000 && (v & 7) == 0
+}
+
+pub fn resolve_fifa_db_ptr(p: &GameProcess, cfg: &Config) -> usize {
+    if !cfg.database.signature.trim().is_empty() {
+        if let Ok(hit) = p.aob_scan(&cfg.database.signature) {
+            if let Ok(target) = p.read_rip_target(hit + cfg.database.rip_offset, 3, 7) {
+                if target > p.module_base && target < p.module_base + p.module_size {
+                    return target;
+                }
+            }
+        }
+    }
+    p.module_base + cfg.database.fallback_offset as usize
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TdbField {
+    pub hash: u32,
+    pub field_idx: u8,
+    pub col_type: u32,
+    pub bit_offset: u32,
+    pub bit_depth: u32,
+    pub min_val: i32,
+    pub max_val: i32,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TdbTable {
+    pub name: String,
+    pub table_id: i32,
+    pub raw_table_addr: usize,
+    pub record_buf_addr: usize,
+    pub huffman_pool_addr: usize,
+    pub huffman_pool_size: usize,
+    pub record_size: usize,
+    pub total_records: usize,
+    pub fields: HashMap<u32, TdbField>,
+}
+
+impl TdbTable {
+    pub fn field(&self, name: &str) -> Result<&TdbField> {
+        let h = tdb_hash(name);
+        self.fields
+            .get(&h)
+            .ok_or_else(|| anyhow!("表 {} 中找不到字段 {}", self.name, name))
+    }
+
+    pub fn read_all_rows(&self, p: &GameProcess) -> Result<Vec<u8>> {
+        if self.total_records == 0 || self.record_size == 0 {
+            return Ok(Vec::new());
+        }
+        let total_bytes = self.total_records.saturating_mul(self.record_size);
+        if total_bytes > 64 * 1024 * 1024 {
+            bail!("表 {} 缓冲区过大 ({total_bytes} 字节)，中止读取", self.name);
+        }
+        let mut buf = vec![0u8; total_bytes + 8];
+        p.read_bytes(self.record_buf_addr, &mut buf[..total_bytes])?;
+        Ok(buf)
+    }
+
+    pub fn read_huffman_pool(&self, p: &GameProcess) -> Vec<u8> {
+        if !is_valid_ptr(self.huffman_pool_addr as u64)
+            || self.huffman_pool_size == 0
+            || self.huffman_pool_size > 32 * 1024 * 1024
+        {
+            return Vec::new();
+        }
+        let mut pool = vec![0u8; self.huffman_pool_size];
+        if p.read_bytes(self.huffman_pool_addr, &mut pool).is_ok() {
+            pool
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn get_int_local(buf: &[u8], rec_size: usize, row: usize, f: &TdbField) -> i32 {
+        if f.bit_depth == 0 || f.bit_depth > 64 {
+            return f.min_val;
+        }
+        let byte_off = ((f.bit_offset >> 3) & 0x1FFF_FFFC) as usize;
+        let shift = f.bit_offset - (byte_off as u32) * 8;
+        let base = row * rec_size + byte_off;
+        if base + 8 > buf.len() {
+            return f.min_val;
+        }
+        let word = u64::from_le_bytes(buf[base..base + 8].try_into().unwrap());
+        let raw_mask = if f.bit_depth >= 64 { u64::MAX } else { (1u64 << f.bit_depth) - 1 };
+        let raw = (word >> shift) & raw_mask;
+        (raw as i32).wrapping_add(f.min_val)
+    }
+
+    pub fn get_str_local(buf: &[u8], pool: &[u8], rec_size: usize, row: usize, f: &TdbField) -> String {
+        if f.col_type != 0 && !pool.is_empty() {
+            let off = Self::get_int_local(buf, rec_size, row, f) as u32;
+            return decode_huffman_string(pool, off as usize);
+        }
+        let byte_off = (f.bit_offset >> 3) as usize;
+        let max_len = (f.bit_depth >> 3) as usize;
+        let base = row * rec_size + byte_off;
+        if max_len == 0 || base >= buf.len() {
+            return String::new();
+        }
+        let end = (base + max_len).min(buf.len());
+        let slice = &buf[base..end];
+        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..nul]).trim().to_string()
+    }
+
+    pub fn write_int_live(&self, p: &GameProcess, row: usize, field_name: &str, value: i32) -> Result<i32> {
+        if row >= self.total_records {
+            bail!("行索引越界: {row} >= {}", self.total_records);
+        }
+        let f = self.field(field_name)?;
+        if f.bit_depth == 0 || f.bit_depth > 32 {
+            bail!("字段 {field_name} 位宽异常 ({})", f.bit_depth);
+        }
+        let mut clamped = value.max(f.min_val);
+        if f.max_val != 0 {
+            clamped = clamped.min(f.max_val);
+        }
+        let raw = clamped.wrapping_sub(f.min_val) as u32 as u64;
+        let byte_off = ((f.bit_offset >> 3) & 0x1FFF_FFFC) as usize;
+        let shift = f.bit_offset - (byte_off as u32) * 8;
+        let raw_mask = if f.bit_depth >= 64 { u64::MAX } else { (1u64 << f.bit_depth) - 1 };
+        let shifted_mask = raw_mask << shift;
+        let addr = self.record_buf_addr + row * self.record_size + byte_off;
+        let cur: u64 = p.read(addr)?;
+        let updated = (cur & !shifted_mask) | ((raw << shift) & shifted_mask);
+        p.write::<u64>(addr, updated)?;
+        Ok(clamped)
+    }
+}
+
+#[allow(dead_code)]
+pub struct TdbClient {
+    pub fifa_db_addr: usize,
+    pub tdb_db_addr: usize,
+    pub tdb_storage_addr: usize,
+    pub num_tables: usize,
+    tables_arr_addr: usize,
+}
+
+fn query_fifa_db_via_service_locator(p: &GameProcess) -> Option<u64> {
+    let mgr_ptr_addr = resolve_service_mgr_ptr(p).unwrap_or(p.module_base + 0xC3B6408);
+    let mgr = p.read::<u64>(mgr_ptr_addr).ok()?;
+    if !is_valid_ptr(mgr) {
+        return None;
+    }
+    let tbl = mgr as usize + 0x48;
+    let bank: u32 = p.read(tbl + 0x32C0).ok()?;
+    let keys_addr = if bank == 0 { tbl } else { tbl + 0x1960 };
+    let vals_addr = if bank == 0 { tbl + 0x878 } else { tbl + 0x21D8 };
+    const CAP: u32 = 0x21D;
+    const DB_KEY: u32 = 0x0AE9_32D0;
+
+    let mut keys_buf = vec![0u8; CAP as usize * 4];
+    p.read_bytes(keys_addr, &mut keys_buf).ok()?;
+    let mut svc: u64 = 0;
+    for probe in 0..CAP {
+        let slot = (DB_KEY.wrapping_add(probe) % CAP) as usize;
+        let k = u32::from_le_bytes(keys_buf[slot * 4..slot * 4 + 4].try_into().ok()?);
+        if k == DB_KEY {
+            svc = p.read::<u64>(vals_addr + slot * 8).ok()?;
+            break;
+        }
+        if k == 0 {
+            break;
+        }
+    }
+    if !is_valid_ptr(svc) {
+        return None;
+    }
+    let obj = (svc as usize).checked_sub(8)?;
+    let fifa_db = p.read::<u64>(obj + 0x20).ok()?;
+    is_valid_ptr(fifa_db).then_some(fifa_db)
+}
+
+fn resolve_service_mgr_ptr(p: &GameProcess) -> Option<usize> {
+    let vt = p.read::<u64>(p.module_base + 0xBF34508).ok()?;
+    if !is_valid_ptr(vt) {
+        return None;
+    }
+    let fn_addr = p.read::<u64>(vt as usize + 0x38).ok()?;
+    if !is_valid_ptr(fn_addr) {
+        return None;
+    }
+    let mut ins = [0u8; 7];
+    p.read_bytes(fn_addr as usize, &mut ins).ok()?;
+    if ins[0] == 0x48 && ins[1] == 0x8B && ins[2] == 0x0D {
+        let target = p.read_rip_target(fn_addr as usize, 3, 7).ok()?;
+        if target > p.module_base && target < p.module_base + p.module_size {
+            return Some(target);
+        }
+    }
+    None
+}
+
+impl TdbClient {
+    pub fn open(p: &GameProcess, cfg: &Config) -> Result<Self> {
+        let ptr_addr = resolve_fifa_db_ptr(p, cfg);
+        let mut fifa_db: u64 = p.read(ptr_addr).unwrap_or(0);
+        if !is_valid_ptr(fifa_db) {
+            if let Some(via_sl) = query_fifa_db_via_service_locator(p) {
+                fifa_db = via_sl;
+            }
+        }
+        if !is_valid_ptr(fifa_db) {
+            bail!("游戏内存数据库尚未初始化 (请确认游戏已进入主菜单或存档)");
+        }
+        let tdb_db: u64 = p.read(fifa_db as usize + 0x08)?;
+        if !is_valid_ptr(tdb_db) {
+            bail!("TDB 实例为空 (g_FifaDatabase+0x08)");
+        }
+        let tdb_storage: u64 = p.read(tdb_db as usize + 0x10)?;
+        let tables_arr: u64 = p.read(tdb_db as usize + 0x30)?;
+        let num_tables: u32 = p.read(tdb_db as usize + 0x38)?;
+        if !is_valid_ptr(tables_arr) || num_tables == 0 || num_tables > 4096 {
+            bail!("TDB 表目录无效 (num_tables={num_tables})");
+        }
+        Ok(Self {
+            fifa_db_addr: fifa_db as usize,
+            tdb_db_addr: tdb_db as usize,
+            tdb_storage_addr: tdb_storage as usize,
+            num_tables: num_tables as usize,
+            tables_arr_addr: tables_arr as usize,
+        })
+    }
+
+    fn find_raw_table_in_storage(&self, p: &GameProcess, table_id: i32) -> Option<usize> {
+        if !is_valid_ptr(self.tdb_storage_addr as u64) {
+            return None;
+        }
+        let mut node = p.read::<u64>(self.tdb_storage_addr + 0x10).ok()?;
+        for _ in 0..4096 {
+            if !is_valid_ptr(node) {
+                break;
+            }
+            let tid: i32 = p.read(node as usize + 0x40).ok()?;
+            if tid == table_id {
+                return Some(node as usize);
+            }
+            node = p.read::<u64>(node as usize + 0x08).ok()?;
+        }
+        None
+    }
+
+    pub fn open_table(&self, p: &GameProcess, name: &str) -> Result<TdbTable> {
+        let want_hash = tdb_hash(name);
+        let mut entries = vec![0u8; self.num_tables * 0x68];
+        p.read_bytes(self.tables_arr_addr, &mut entries)?;
+
+        let mut matched: Option<(i32, u64, u64, u8)> = None;
+        for i in 0..self.num_tables {
+            let e = &entries[i * 0x68..(i + 1) * 0x68];
+            let h = u32::from_le_bytes(e[0x10..0x14].try_into().unwrap());
+            if h == want_hash {
+                let tid = i32::from_le_bytes(e[0x14..0x18].try_into().unwrap());
+                let raw_ptr = u64::from_le_bytes(e[0x28..0x30].try_into().unwrap());
+                let fdesc_ptr = u64::from_le_bytes(e[0x30..0x38].try_into().unwrap());
+                let nfields = e[0x38];
+                matched = Some((tid, raw_ptr, fdesc_ptr, nfields));
+                break;
+            }
+        }
+        let (table_id, cached_raw, fdesc_ptr, num_fields) =
+            matched.ok_or_else(|| anyhow!("在内存中找不到 TDB 表 \"{name}\" (hash={want_hash:#X})"))?;
+
+        let raw_addr = if is_valid_ptr(cached_raw) {
+            cached_raw as usize
+        } else {
+            self.find_raw_table_in_storage(p, table_id)
+                .ok_or_else(|| anyhow!("表 \"{name}\" (id={table_id}) 尚未加载到 TDBStorage"))?
+        };
+
+        let mut hdr = [0u8; 0x84];
+        p.read_bytes(raw_addr, &mut hdr)?;
+        let record_buf = u64::from_le_bytes(hdr[0x30..0x38].try_into().unwrap());
+        let huffman_pool = u64::from_le_bytes(hdr[0x38..0x40].try_into().unwrap());
+        let record_size = u32::from_le_bytes(hdr[0x44..0x48].try_into().unwrap()) as usize;
+        let huffman_size = u32::from_le_bytes(hdr[0x50..0x54].try_into().unwrap()) as usize;
+        let total_records = u16::from_le_bytes(hdr[0x7C..0x7E].try_into().unwrap()) as usize;
+        let num_raw_fields = hdr[0x82] as usize;
+        if !is_valid_ptr(record_buf) && total_records > 0 {
+            bail!("表 \"{name}\" 记录缓冲区指针无效");
+        }
+
+        let mut raw_cols = vec![0u8; num_raw_fields * 0x10];
+        if num_raw_fields > 0 {
+            p.read_bytes(raw_addr + 0x84, &mut raw_cols)?;
+        }
+
+        let mut fields = HashMap::new();
+        if is_valid_ptr(fdesc_ptr) && num_fields > 0 {
+            let mut fbuf = vec![0u8; num_fields as usize * 0x50];
+            p.read_bytes(fdesc_ptr as usize, &mut fbuf)?;
+            for i in 0..num_fields as usize {
+                let d = &fbuf[i * 0x50..(i + 1) * 0x50];
+                let fhash = u32::from_le_bytes(d[0x10..0x14].try_into().unwrap());
+                let fidx = d[0x1E];
+                let min_val = i32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
+                let max_val = i32::from_le_bytes(d[0x24..0x28].try_into().unwrap());
+                if (fidx as usize) < num_raw_fields {
+                    let c = &raw_cols[fidx as usize * 0x10..(fidx as usize + 1) * 0x10];
+                    let col_type = u32::from_le_bytes(c[0x00..0x04].try_into().unwrap());
+                    let bit_offset = u32::from_le_bytes(c[0x04..0x08].try_into().unwrap());
+                    let bit_depth = u32::from_le_bytes(c[0x0C..0x10].try_into().unwrap());
+                    fields.insert(
+                        fhash,
+                        TdbField {
+                            hash: fhash,
+                            field_idx: fidx,
+                            col_type,
+                            bit_offset,
+                            bit_depth,
+                            min_val,
+                            max_val,
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(TdbTable {
+            name: name.to_string(),
+            table_id,
+            raw_table_addr: raw_addr,
+            record_buf_addr: record_buf as usize,
+            huffman_pool_addr: huffman_pool as usize,
+            huffman_pool_size: huffman_size,
+            record_size,
+            total_records,
+            fields,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TdbPlayer {
+    pub row_index: usize,
+    pub link_row: Option<usize>, // teamplayerlinks 对应行，用于直改状态 Form / 伤病 / 红黄牌
+    pub player_id: u32,
+    pub name: String,
+    pub search_key: String,
+    pub team_id: i32,
+    pub team_name: String,
+    pub overall: i32,
+    pub potential: i32,
+    pub skill_moves: i32, // 0..4 (显示为 +1★)
+    pub weak_foot: i32,   // 1..5
+    pub form: i32,        // 0..5 (teamplayerlinks.form)
+    pub injury: i32,      // 0 = 健康
+    pub birthdate: i32,
+    pub positions: Vec<i32>,
+    pub trait1: u32,
+    pub trait2: u32,
+    pub icontrait1: u32,
+    pub icontrait2: u32,
+}
+
+impl TdbPlayer {
+    pub fn playstyle_bits(&self) -> Vec<u32> {
+        decode_masks(self.trait1, self.trait2)
+    }
+
+    pub fn playstyle_plus_bits(&self) -> Vec<u32> {
+        decode_masks(self.icontrait1, self.icontrait2)
+    }
+}
+
+fn decode_masks(m1: u32, m2: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for b in 0..30u32 {
+        if (m1 & (1u32 << b)) != 0 {
+            out.push(b);
+        }
+    }
+    for b in 0..20u32 {
+        if (m2 & (1u32 << b)) != 0 {
+            out.push(30 + b);
+        }
+    }
+    out
+}
+
+/// 单人内存直改补丁
+#[derive(Debug, Clone, Default)]
+pub struct DirectPlayerWrite {
+    pub overall: Option<i32>,
+    pub potential: Option<i32>,
+    pub all_attrs_99: bool,
+    pub skill_moves: Option<i32>,
+    pub weak_foot: Option<i32>,
+    pub form: Option<i32>, // 0..5 (teamplayerlinks.form)
+    pub heal_and_clear_cards: bool,
+    pub add_birthdate_days: Option<i32>,
+    pub positions: Option<(Vec<i32>, bool)>, // (pos_ids, append_mode)
+    pub playstyles: Option<Vec<u32>>,
+    pub playstyles_plus: Option<Vec<u32>>,
+    pub replace_playstyles: bool,
+}
+
+/// 生涯模式我方全队内存直改配置 (零 Live Editor 依赖)
+#[derive(Debug, Clone, Default)]
+pub struct CareerBatchWrite {
+    pub team_max_form_and_heal: bool, // 全队状态 Form=5 + 治愈伤病 + 清红黄牌
+    pub team_anti_aging: bool,        // 老将防衰退 (年轻5岁 + 潜力不低于总评)
+    pub team_5star_all: bool,         // 全队 5★花式 + 5★逆足
+    pub team_potential_99: bool,      // 全队潜力 99
+    pub team_all_99: bool,            // 全队总评 + 全部 34 项能力 99
+    pub team_apply_playstyles: bool,  // 全队批量加上已选 PlayStyles / PlayStyle+
+    pub youth_potential_99: bool,     // 青训学院全员潜力 99 (career_youthplayers)
+    pub boost_club_rating: bool,      // 俱乐部估值/盈利/青训评级拉满 (teams)
+}
+
+pub struct PlayerCatalog {
+    pub players_table: TdbTable,
+    pub links_table: Option<TdbTable>,
+    pub teams_table: Option<TdbTable>,
+    pub youth_table: Option<TdbTable>,
+    pub players: Vec<TdbPlayer>,
+    pub total_tables: usize,
+    pub career_team: Option<(i32, String)>,
+    pub youth_player_ids: Vec<u32>,
+    team_rows: HashMap<i32, usize>,
+}
+
+impl PlayerCatalog {
+    pub fn load(p: &GameProcess, cfg: &Config) -> Result<Self> {
+        let client = TdbClient::open(p, cfg)?;
+
+        // 1. 加载 playernames (+ dcplayernames)
+        let mut names: HashMap<i32, String> = HashMap::with_capacity(65536);
+        for tbl_name in ["playernames", "dcplayernames"] {
+            if let Ok(nt) = client.open_table(p, tbl_name) {
+                if let (Ok(f_id), Ok(f_name)) = (nt.field("nameid"), nt.field("name")) {
+                    let pool = nt.read_huffman_pool(p);
+                    if let Ok(buf) = nt.read_all_rows(p) {
+                        for row in 0..nt.total_records {
+                            let id = TdbTable::get_int_local(&buf, nt.record_size, row, f_id);
+                            let s = TdbTable::get_str_local(&buf, &pool, nt.record_size, row, f_name);
+                            if !s.is_empty() {
+                                names.insert(id, s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1b. 加载 editedplayernames (传奇/自定义名称)
+        let mut edited_names: HashMap<u32, String> = HashMap::new();
+        if let Ok(et) = client.open_table(p, "editedplayernames") {
+            if let Ok(f_pid) = et.field("playerid") {
+                let f_cn = et.field("commonname").ok();
+                let f_fn = et.field("firstname").ok();
+                let f_sn = et.field("surname").ok();
+                let pool = et.read_huffman_pool(p);
+                if let Ok(buf) = et.read_all_rows(p) {
+                    for row in 0..et.total_records {
+                        let pid = TdbTable::get_int_local(&buf, et.record_size, row, f_pid);
+                        if pid <= 0 {
+                            continue;
+                        }
+                        let cn = f_cn
+                            .map(|f| TdbTable::get_str_local(&buf, &pool, et.record_size, row, f))
+                            .unwrap_or_default();
+                        let display = if !cn.is_empty() {
+                            cn
+                        } else {
+                            let fnm = f_fn
+                                .map(|f| TdbTable::get_str_local(&buf, &pool, et.record_size, row, f))
+                                .unwrap_or_default();
+                            let snm = f_sn
+                                .map(|f| TdbTable::get_str_local(&buf, &pool, et.record_size, row, f))
+                                .unwrap_or_default();
+                            match (fnm.is_empty(), snm.is_empty()) {
+                                (false, false) => format!("{fnm} {snm}"),
+                                (false, true) => fnm,
+                                (true, false) => snm,
+                                (true, true) => String::new(),
+                            }
+                        };
+                        if !display.is_empty() {
+                            edited_names.insert(pid as u32, display);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. 加载 teams (teamid -> teamname & row_index)
+        let mut team_names: HashMap<i32, String> = HashMap::with_capacity(2048);
+        let mut team_rows: HashMap<i32, usize> = HashMap::with_capacity(2048);
+        let teams_table = client.open_table(p, "teams").ok();
+        if let Some(ref tt) = teams_table {
+            if let (Ok(f_id), Ok(f_name)) = (tt.field("teamid"), tt.field("teamname")) {
+                let pool = tt.read_huffman_pool(p);
+                if let Ok(buf) = tt.read_all_rows(p) {
+                    for row in 0..tt.total_records {
+                        let id = TdbTable::get_int_local(&buf, tt.record_size, row, f_id);
+                        let s = TdbTable::get_str_local(&buf, &pool, tt.record_size, row, f_name);
+                        if id > 0 {
+                            team_rows.insert(id, row);
+                            if !s.is_empty() {
+                                team_names.insert(id, s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. 自动从 cm_teamsheets 识别当前生涯模式我方球队 ID
+        let mut career_team: Option<(i32, String)> = None;
+        if let Ok(cm) = client.open_table(p, "cm_teamsheets") {
+            if let Ok(f_tid) = cm.field("teamid") {
+                if let Ok(buf) = cm.read_all_rows(p) {
+                    for row in 0..cm.total_records {
+                        let tid = TdbTable::get_int_local(&buf, cm.record_size, row, f_tid);
+                        if tid > 0 {
+                            let name = team_names
+                                .get(&tid)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Team #{tid}"));
+                            career_team = Some((tid, name));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2c. 加载 career_youthplayers
+        let youth_table = client.open_table(p, "career_youthplayers").ok();
+        let mut youth_player_ids = Vec::new();
+        if let Some(ref yt) = youth_table {
+            if let Ok(f_pid) = yt.field("playerid") {
+                if let Ok(buf) = yt.read_all_rows(p) {
+                    for row in 0..yt.total_records {
+                        let pid = TdbTable::get_int_local(&buf, yt.record_size, row, f_pid);
+                        if pid > 0 {
+                            youth_player_ids.push(pid as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 加载 teamplayerlinks (playerid -> (teamid, link_row, form, injury))
+        let links_table = client.open_table(p, "teamplayerlinks").ok();
+        let mut player_link: HashMap<u32, (i32, usize, i32, i32)> = HashMap::with_capacity(32768);
+        if let Some(ref lt) = links_table {
+            if let (Ok(f_pid), Ok(f_tid)) = (lt.field("playerid"), lt.field("teamid")) {
+                let f_form = lt.field("form").ok();
+                let f_inj = lt.field("injury").ok();
+                if let Ok(buf) = lt.read_all_rows(p) {
+                    for row in 0..lt.total_records {
+                        let pid = TdbTable::get_int_local(&buf, lt.record_size, row, f_pid);
+                        let tid = TdbTable::get_int_local(&buf, lt.record_size, row, f_tid);
+                        if pid > 0 && tid > 0 {
+                            let fm = f_form.map(|f| TdbTable::get_int_local(&buf, lt.record_size, row, f)).unwrap_or(3);
+                            let inj = f_inj.map(|f| TdbTable::get_int_local(&buf, lt.record_size, row, f)).unwrap_or(0);
+                            // 优先匹配当前生涯球队的 link 记录
+                            let is_career_club = career_team.as_ref().is_some_and(|(ct, _)| *ct == tid);
+                            if is_career_club || !player_link.contains_key(&(pid as u32)) {
+                                player_link.insert(pid as u32, (tid, row, fm, inj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 加载 players
+        let db = &cfg.database;
+        let pt = client.open_table(p, &db.players_table)?;
+        let pbuf = pt.read_all_rows(p)?;
+        let f_pid = pt.field("playerid")?;
+        let f_fn = pt.field("firstnameid").ok();
+        let f_ln = pt.field("lastnameid").ok();
+        let f_cn = pt.field("commonnameid").ok();
+        let f_ovr = pt.field("overallrating").ok();
+        let f_pot = pt.field("potential").ok();
+        let f_sm = pt.field("skillmoves").ok();
+        let f_wf = pt.field("weakfootabilitytypecode").ok();
+        let f_bd = pt.field("birthdate").ok();
+        let f_t1 = pt.field(&db.playstyle_field).ok();
+        let f_t2 = pt.field(&db.playstyle_field2).ok();
+        let f_it1 = pt.field(&db.playstyle_plus_field).ok();
+        let f_it2 = pt.field(&db.playstyle_plus_field2).ok();
+        let f_pos: Vec<Option<&TdbField>> = db.position_fields.iter().map(|pf| pt.field(pf).ok()).collect();
+
+        let mut players = Vec::with_capacity(pt.total_records);
+        for row in 0..pt.total_records {
+            let pid = TdbTable::get_int_local(&pbuf, pt.record_size, row, f_pid);
+            if pid <= 0 {
+                continue;
+            }
+            let pid_u = pid as u32;
+            let full_name = if let Some(ed) = edited_names.get(&pid_u) {
+                ed.clone()
+            } else {
+                let common = f_cn
+                    .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f))
+                    .and_then(|id| (id > 0).then(|| names.get(&id)).flatten())
+                    .cloned();
+                if let Some(c) = common {
+                    c
+                } else {
+                    let first = f_fn
+                        .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f))
+                        .and_then(|id| names.get(&id))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let last = f_ln
+                        .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f))
+                        .and_then(|id| names.get(&id))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    match (first.is_empty(), last.is_empty()) {
+                        (false, false) => format!("{first} {last}"),
+                        (false, true) => first.to_string(),
+                        (true, false) => last.to_string(),
+                        (true, true) => format!("Player #{pid_u}"),
+                    }
+                }
+            };
+
+            let (team_id, link_row, form, injury) = player_link
+                .get(&pid_u)
+                .map(|&(tid, lrow, fm, inj)| (tid, Some(lrow), fm, inj))
+                .unwrap_or((0, None, 3, 0));
+            let team_name = team_names
+                .get(&team_id)
+                .cloned()
+                .unwrap_or_else(|| if team_id > 0 { format!("Team #{team_id}") } else { "自由球员".into() });
+
+            let overall = f_ovr.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let potential = f_pot.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let skill_moves = f_sm.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let weak_foot = f_wf.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let birthdate = f_bd.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let trait1 = f_t1.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f) as u32).unwrap_or(0);
+            let trait2 = f_t2.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f) as u32).unwrap_or(0);
+            let icontrait1 = f_it1.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f) as u32).unwrap_or(0);
+            let icontrait2 = f_it2.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f) as u32).unwrap_or(0);
+
+            let mut positions = Vec::new();
+            for pf in &f_pos {
+                if let Some(f) = pf {
+                    let v = TdbTable::get_int_local(&pbuf, pt.record_size, row, f);
+                    if v >= 0 && v <= 28 && !positions.contains(&v) {
+                        positions.push(v);
+                    }
+                }
+            }
+
+            let search_key = format!("{} {} {}", full_name.to_lowercase(), team_name.to_lowercase(), pid_u);
+            players.push(TdbPlayer {
+                row_index: row,
+                link_row,
+                player_id: pid_u,
+                name: full_name,
+                search_key,
+                team_id,
+                team_name,
+                overall,
+                potential,
+                skill_moves,
+                weak_foot,
+                form,
+                injury,
+                birthdate,
+                positions,
+                trait1,
+                trait2,
+                icontrait1,
+                icontrait2,
+            });
+        }
+
+        players.sort_by(|a, b| b.overall.cmp(&a.overall).then_with(|| a.player_id.cmp(&b.player_id)));
+
+        Ok(Self {
+            players_table: pt,
+            links_table,
+            teams_table,
+            youth_table,
+            players,
+            total_tables: client.num_tables,
+            career_team,
+            youth_player_ids,
+            team_rows,
+        })
+    }
+
+    pub fn search(&self, query: &str, limit: usize) -> Vec<usize> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|s| s.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut out = Vec::with_capacity(limit.min(self.players.len()));
+        for (i, pl) in self.players.iter().enumerate() {
+            if terms.is_empty() || terms.iter().all(|t| pl.search_key.contains(t)) {
+                out.push(i);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// 直接写回单个球员的实时内存数据
+    pub fn apply_write(
+        &mut self,
+        p: &GameProcess,
+        cfg: &Config,
+        player_id: u32,
+        patch: &DirectPlayerWrite,
+    ) -> Result<String> {
+        let idx = self
+            .players
+            .iter()
+            .position(|pl| pl.player_id == player_id)
+            .ok_or_else(|| anyhow!("内存球员库中找不到 player_id={player_id}"))?;
+        let row = self.players[idx].row_index;
+        let pt = &self.players_table;
+        let db = &cfg.database;
+        let mut changes = Vec::new();
+
+        if let Some(ovr) = patch.overall {
+            let v = pt.write_int_live(p, row, "overallrating", ovr.clamp(1, 99))?;
+            self.players[idx].overall = v;
+            changes.push(format!("OVR={v}"));
+        }
+        if patch.all_attrs_99 {
+            for &attr in ALL_34_PLAYER_ATTRS {
+                if pt.field(attr).is_ok() {
+                    let _ = pt.write_int_live(p, row, attr, 99);
+                }
+            }
+            if pt.field("overallrating").is_ok() {
+                let _ = pt.write_int_live(p, row, "overallrating", 99);
+                self.players[idx].overall = 99;
+            }
+            changes.push("34项全能力=99".into());
+        }
+        if let Some(pot) = patch.potential {
+            let v = pt.write_int_live(p, row, "potential", pot.clamp(1, 99))?;
+            self.players[idx].potential = v;
+            changes.push(format!("POT={v}"));
+        }
+        if let Some(sm) = patch.skill_moves {
+            let v = pt.write_int_live(p, row, "skillmoves", sm.clamp(0, 4))?;
+            self.players[idx].skill_moves = v;
+            changes.push(format!("花式={}★", v + 1));
+        }
+        if let Some(wf) = patch.weak_foot {
+            let v = pt.write_int_live(p, row, "weakfootabilitytypecode", wf.clamp(1, 5))?;
+            self.players[idx].weak_foot = v;
+            changes.push(format!("逆足={v}★"));
+        }
+        if let Some(days) = patch.add_birthdate_days {
+            if self.players[idx].birthdate > 0 {
+                let next_bd = self.players[idx].birthdate + days;
+                let v = pt.write_int_live(p, row, "birthdate", next_bd)?;
+                self.players[idx].birthdate = v;
+                changes.push(format!("年轻{}岁", days / 365));
+            }
+        }
+        if let Some((ref new_pos, append)) = patch.positions {
+            let mut final_pos = if append { self.players[idx].positions.clone() } else { Vec::new() };
+            for &pos in new_pos {
+                if !final_pos.contains(&pos) && final_pos.len() < db.position_fields.len() {
+                    final_pos.push(pos);
+                }
+            }
+            for (slot, fname) in db.position_fields.iter().enumerate() {
+                if pt.field(fname).is_ok() {
+                    let val = final_pos.get(slot).copied().unwrap_or(-1);
+                    let _ = pt.write_int_live(p, row, fname, val);
+                }
+            }
+            self.players[idx].positions = final_pos;
+            changes.push(format!("位置={}个", self.players[idx].positions.len()));
+        }
+        if let Some(ref bits) = patch.playstyles {
+            let (m1, m2) = split_masks(bits);
+            let n1 = if patch.replace_playstyles { m1 } else { self.players[idx].trait1 | m1 };
+            let n2 = if patch.replace_playstyles { m2 } else { self.players[idx].trait2 | m2 };
+            if pt.field(&db.playstyle_field).is_ok() {
+                let _ = pt.write_int_live(p, row, &db.playstyle_field, n1 as i32)?;
+                self.players[idx].trait1 = n1;
+            }
+            if pt.field(&db.playstyle_field2).is_ok() {
+                let _ = pt.write_int_live(p, row, &db.playstyle_field2, n2 as i32)?;
+                self.players[idx].trait2 = n2;
+            }
+            changes.push(format!("PlayStyles({})", bits.len()));
+        }
+        if let Some(ref bits) = patch.playstyles_plus {
+            let (p1, p2) = split_masks(bits);
+            let n1 = if patch.replace_playstyles { p1 } else { self.players[idx].icontrait1 | p1 };
+            let n2 = if patch.replace_playstyles { p2 } else { self.players[idx].icontrait2 | p2 };
+            if pt.field(&db.playstyle_plus_field).is_ok() {
+                let _ = pt.write_int_live(p, row, &db.playstyle_plus_field, n1 as i32)?;
+                self.players[idx].icontrait1 = n1;
+            }
+            if pt.field(&db.playstyle_plus_field2).is_ok() {
+                let _ = pt.write_int_live(p, row, &db.playstyle_plus_field2, n2 as i32)?;
+                self.players[idx].icontrait2 = n2;
+            }
+            changes.push(format!("PlayStyle+({})", bits.len()));
+        }
+        if let (Some(lt), Some(lrow)) = (&self.links_table, self.players[idx].link_row) {
+            if let Some(fm) = patch.form {
+                if lt.field("form").is_ok() {
+                    let v = lt.write_int_live(p, lrow, "form", fm.clamp(0, 5))?;
+                    self.players[idx].form = v;
+                    changes.push(format!("状态Form={v}/5"));
+                }
+            }
+            if patch.heal_and_clear_cards {
+                if lt.field("injury").is_ok() {
+                    let _ = lt.write_int_live(p, lrow, "injury", 0);
+                    self.players[idx].injury = 0;
+                }
+                if lt.field("reds").is_ok() {
+                    let _ = lt.write_int_live(p, lrow, "reds", 0);
+                }
+                if lt.field("yellows").is_ok() {
+                    let _ = lt.write_int_live(p, lrow, "yellows", 0);
+                }
+                changes.push("治愈伤病+清红黄牌".into());
+            }
+        }
+
+        if changes.is_empty() {
+            bail!("未勾选任何要写入内存的修改项");
+        }
+        Ok(format!(
+            "已直接写入游戏内存: {} (ID {}) [{}]",
+            self.players[idx].name,
+            player_id,
+            changes.join(", ")
+        ))
+    }
+
+    /// 生涯模式全队 & 青训 & 俱乐部内存直改 (零 Live Editor 依赖)
+    pub fn apply_career_batch(
+        &mut self,
+        p: &GameProcess,
+        cfg: &Config,
+        batch: &CareerBatchWrite,
+        playstyles: &[u32],
+        playstyles_plus: &[u32],
+    ) -> Result<String> {
+        let mut summary = Vec::new();
+
+        // 1. 我方生涯球队全员批量修改
+        let need_squad = batch.team_max_form_and_heal
+            || batch.team_anti_aging
+            || batch.team_5star_all
+            || batch.team_potential_99
+            || batch.team_all_99
+            || batch.team_apply_playstyles;
+
+        if need_squad {
+            let (team_id, team_name) = self
+                .career_team
+                .clone()
+                .ok_or_else(|| anyhow!("未检测到生涯模式我方球队 (请先进入生涯存档并点击重新加载内存球员库)"))?;
+            let indices: Vec<usize> = self
+                .players
+                .iter()
+                .enumerate()
+                .filter(|(_, pl)| pl.team_id == team_id)
+                .map(|(i, _)| i)
+                .collect();
+            let db = &cfg.database;
+            let (m1, m2) = split_masks(playstyles);
+            let (p1, p2) = split_masks(playstyles_plus);
+
+            for &idx in &indices {
+                let row = self.players[idx].row_index;
+                if batch.team_max_form_and_heal {
+                    if let (Some(lt), Some(lrow)) = (&self.links_table, self.players[idx].link_row) {
+                        if lt.field("form").is_ok() {
+                            let _ = lt.write_int_live(p, lrow, "form", 5);
+                            self.players[idx].form = 5;
+                        }
+                        if lt.field("injury").is_ok() {
+                            let _ = lt.write_int_live(p, lrow, "injury", 0);
+                            self.players[idx].injury = 0;
+                        }
+                        if lt.field("reds").is_ok() {
+                            let _ = lt.write_int_live(p, lrow, "reds", 0);
+                        }
+                        if lt.field("yellows").is_ok() {
+                            let _ = lt.write_int_live(p, lrow, "yellows", 0);
+                        }
+                    }
+                }
+                if batch.team_anti_aging {
+                    if self.players[idx].birthdate > 0 && self.players[idx].birthdate < 152500 {
+                        let nb = self.players[idx].birthdate + 5 * 365;
+                        if let Ok(v) = self.players_table.write_int_live(p, row, "birthdate", nb) {
+                            self.players[idx].birthdate = v;
+                        }
+                    }
+                    if self.players[idx].potential < self.players[idx].overall {
+                        let ovr = self.players[idx].overall;
+                        if let Ok(v) = self.players_table.write_int_live(p, row, "potential", ovr) {
+                            self.players[idx].potential = v;
+                        }
+                    }
+                }
+                if batch.team_5star_all {
+                    if let Ok(v) = self.players_table.write_int_live(p, row, "skillmoves", 4) {
+                        self.players[idx].skill_moves = v;
+                    }
+                    if let Ok(v) = self.players_table.write_int_live(p, row, "weakfootabilitytypecode", 5) {
+                        self.players[idx].weak_foot = v;
+                    }
+                }
+                if batch.team_potential_99 {
+                    if let Ok(v) = self.players_table.write_int_live(p, row, "potential", 99) {
+                        self.players[idx].potential = v;
+                    }
+                }
+                if batch.team_all_99 {
+                    for &attr in ALL_34_PLAYER_ATTRS {
+                        if self.players_table.field(attr).is_ok() {
+                            let _ = self.players_table.write_int_live(p, row, attr, 99);
+                        }
+                    }
+                    if let Ok(v) = self.players_table.write_int_live(p, row, "overallrating", 99) {
+                        self.players[idx].overall = v;
+                    }
+                }
+                if batch.team_apply_playstyles {
+                    if m1 != 0 && self.players_table.field(&db.playstyle_field).is_ok() {
+                        let n1 = self.players[idx].trait1 | m1;
+                        let _ = self.players_table.write_int_live(p, row, &db.playstyle_field, n1 as i32);
+                        self.players[idx].trait1 = n1;
+                    }
+                    if m2 != 0 && self.players_table.field(&db.playstyle_field2).is_ok() {
+                        let n2 = self.players[idx].trait2 | m2;
+                        let _ = self.players_table.write_int_live(p, row, &db.playstyle_field2, n2 as i32);
+                        self.players[idx].trait2 = n2;
+                    }
+                    if p1 != 0 && self.players_table.field(&db.playstyle_plus_field).is_ok() {
+                        let n1 = self.players[idx].icontrait1 | p1;
+                        let _ = self.players_table.write_int_live(p, row, &db.playstyle_plus_field, n1 as i32);
+                        self.players[idx].icontrait1 = n1;
+                    }
+                    if p2 != 0 && self.players_table.field(&db.playstyle_plus_field2).is_ok() {
+                        let n2 = self.players[idx].icontrait2 | p2;
+                        let _ = self.players_table.write_int_live(p, row, &db.playstyle_plus_field2, n2 as i32);
+                        self.players[idx].icontrait2 = n2;
+                    }
+                }
+            }
+            summary.push(format!("{team_name} 全队 {} 人已直接写入内存", indices.len()));
+        }
+
+        // 2. 青训学院全员潜力 99 (career_youthplayers + players)
+        if batch.youth_potential_99 {
+            let yset: HashSet<u32> = self.youth_player_ids.iter().copied().collect();
+            let mut ycnt = 0usize;
+            for pl in &mut self.players {
+                if yset.contains(&pl.player_id) {
+                    if let Ok(v) = self.players_table.write_int_live(p, pl.row_index, "potential", 99) {
+                        pl.potential = v;
+                        ycnt += 1;
+                    }
+                }
+            }
+            if let Some(ref yt) = self.youth_table {
+                for r in 0..yt.total_records {
+                    if yt.field("potentialvariance").is_ok() {
+                        let _ = yt.write_int_live(p, r, "potentialvariance", 0);
+                    }
+                    if yt.field("swinglowpotential").is_ok() {
+                        let _ = yt.write_int_live(p, r, "swinglowpotential", 0);
+                    }
+                }
+            }
+            summary.push(format!("青训学院 {ycnt} 人潜力已拉满 99"));
+        }
+
+        // 3. 俱乐部估值 / 盈利 / 青训评级拉满 (teams)
+        if batch.boost_club_rating {
+            if let (Some((tid, tname)), Some(ref tt)) = (&self.career_team, &self.teams_table) {
+                if let Some(&trow) = self.team_rows.get(tid) {
+                    if tt.field("clubworth").is_ok() {
+                        let _ = tt.write_int_live(p, trow, "clubworth", 9_999_999);
+                    }
+                    if tt.field("profitability").is_ok() {
+                        let _ = tt.write_int_live(p, trow, "profitability", 10);
+                    }
+                    if tt.field("youthdevelopment").is_ok() {
+                        let _ = tt.write_int_live(p, trow, "youthdevelopment", 10);
+                    }
+                    summary.push(format!("{tname} 俱乐部估值/盈利/青训评级已拉满"));
+                }
+            }
+        }
+
+        if summary.is_empty() {
+            bail!("请先勾选至少一项生涯强化选项");
+        }
+        Ok(summary.join(" | "))
+    }
+}
+
+/// 解码 EA TDB 字节级 Huffman 压缩字符串
+fn decode_huffman_string(pool: &[u8], off: usize) -> String {
+    if off == 0xFFFF_FFFF || off >= pool.len() {
+        return String::new();
+    }
+    let out_len = pool[off] as usize;
+    if out_len == 0 || out_len > 128 {
+        return String::new();
+    }
+    let pos = off + 1;
+    let mut bit_idx = 0usize;
+    let mut out = Vec::with_capacity(out_len);
+    for _ in 0..out_len {
+        let mut node = 0usize;
+        let mut ok = false;
+        for _ in 0..64 {
+            let byte_pos = pos + (bit_idx >> 3);
+            if byte_pos >= pool.len() {
+                break;
+            }
+            let bit = ((pool[byte_pos] >> (7 - (bit_idx & 7))) & 1) as usize;
+            bit_idx += 1;
+            let entry_off = node * 4 + bit * 2;
+            if entry_off + 1 >= pool.len() {
+                break;
+            }
+            let lo = pool[entry_off];
+            let hi = pool[entry_off + 1];
+            if lo == 0 {
+                if hi != 0 {
+                    out.push(hi);
+                }
+                ok = true;
+                break;
+            } else {
+                node = (lo as usize) | ((hi as usize) << 8);
+            }
+        }
+        if !ok {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn split_masks(bits: &[u32]) -> (u32, u32) {
+    let mut m1 = 0u32;
+    let mut m2 = 0u32;
+    for &b in bits {
+        if b < 30 {
+            m1 |= 1u32 << b;
+        } else if b < 60 {
+            m2 |= 1u32 << (b - 30);
+        }
+    }
+    (m1, m2)
+}
