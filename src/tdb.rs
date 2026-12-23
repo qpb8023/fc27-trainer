@@ -194,7 +194,7 @@ pub struct TdbClient {
     tables_arr_addr: usize,
 }
 
-fn query_fifa_db_via_service_locator(p: &GameProcess) -> Option<u64> {
+fn query_service_locator(p: &GameProcess, service_key: u32) -> Option<usize> {
     let mgr_ptr_addr = resolve_service_mgr_ptr(p).unwrap_or(p.module_base + 0xC3B6408);
     let mgr = p.read::<u64>(mgr_ptr_addr).ok()?;
     if !is_valid_ptr(mgr) {
@@ -205,28 +205,217 @@ fn query_fifa_db_via_service_locator(p: &GameProcess) -> Option<u64> {
     let keys_addr = if bank == 0 { tbl } else { tbl + 0x1960 };
     let vals_addr = if bank == 0 { tbl + 0x878 } else { tbl + 0x21D8 };
     const CAP: u32 = 0x21D;
-    const DB_KEY: u32 = 0x0AE9_32D0;
 
     let mut keys_buf = vec![0u8; CAP as usize * 4];
     p.read_bytes(keys_addr, &mut keys_buf).ok()?;
-    let mut svc: u64 = 0;
     for probe in 0..CAP {
-        let slot = (DB_KEY.wrapping_add(probe) % CAP) as usize;
+        let slot = (service_key.wrapping_add(probe) % CAP) as usize;
         let k = u32::from_le_bytes(keys_buf[slot * 4..slot * 4 + 4].try_into().ok()?);
-        if k == DB_KEY {
-            svc = p.read::<u64>(vals_addr + slot * 8).ok()?;
-            break;
+        if k == service_key {
+            let svc = p.read::<u64>(vals_addr + slot * 8).ok()?;
+            return is_valid_ptr(svc).then_some(svc as usize);
         }
         if k == 0 {
             break;
         }
     }
-    if !is_valid_ptr(svc) {
-        return None;
-    }
-    let obj = (svc as usize).checked_sub(8)?;
+    None
+}
+
+fn query_fifa_db_via_service_locator(p: &GameProcess) -> Option<u64> {
+    const DB_KEY: u32 = 0x0AE9_32D0;
+    let svc = query_service_locator(p, DB_KEY)?;
+    let obj = svc.checked_sub(8)?;
     let fifa_db = p.read::<u64>(obj + 0x20).ok()?;
     is_valid_ptr(fifa_db).then_some(fifa_db)
+}
+
+/// 生涯模式实时 C++ 管理器句柄 (通过 ServiceLocator key=0x1DE076A5 -> hub = *(svc+0x18) 定位)
+/// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
+struct CareerLiveManagers {
+    fitness_mgr: Option<usize>,    // hub[0x2D] (arr @ +0x5B8)
+    form_mgr: Option<usize>,       // hub[0x50] (arr @ +0xA18)
+    morale_mgr: Option<usize>,     // hub[0x53] (arr @ +0xA78)
+    suspension_mgr: Option<usize>, // hub[0x72] (arr @ +0xE58)
+}
+
+impl CareerLiveManagers {
+    fn get_mgr(p: &GameProcess, hub: usize, id: usize) -> Option<usize> {
+        let cnt: u32 = p.read(hub + id * 0x20 + 0x10).ok()?;
+        if cnt == 0 || cnt > 16 {
+            return None;
+        }
+        let arr: u64 = p.read(hub + id * 0x20 + 0x18).ok()?;
+        if !is_valid_ptr(arr) {
+            return None;
+        }
+        let obj: u64 = p.read(arr as usize).ok()?;
+        is_valid_ptr(obj).then_some(obj as usize)
+    }
+
+    fn resolve(p: &GameProcess) -> Option<Self> {
+        const CAREER_HUB_KEY: u32 = 0x1DE0_76A5;
+        let svc = query_service_locator(p, CAREER_HUB_KEY)?;
+        let hub: u64 = p.read(svc + 0x18).ok()?;
+        if !is_valid_ptr(hub) {
+            return None;
+        }
+        let hub = hub as usize;
+        Some(Self {
+            fitness_mgr: Self::get_mgr(p, hub, 0x2D),
+            form_mgr: Self::get_mgr(p, hub, 0x50),
+            morale_mgr: Self::get_mgr(p, hub, 0x53),
+            suspension_mgr: Self::get_mgr(p, hub, 0x72),
+        })
+    }
+
+    /// 写入单个或全部球员的实时生涯状态(Form)、士气(Morale)、体能/伤病(Fitness)和黄牌/停赛(Suspension)
+    /// 返回 (form_updated, morale_updated, fitness_updated, susp_cleared)
+    fn apply_form_morale_heal(
+        &self,
+        p: &GameProcess,
+        target_pid: Option<u32>,
+        team_id: Option<i32>,
+        squad_pids: &HashSet<u32>,
+        form_0_to_5: Option<i32>,
+        heal_and_clear: bool,
+    ) -> (usize, usize, usize, usize) {
+        let mut form_cnt = 0usize;
+        let mut morale_cnt = 0usize;
+        let mut fit_cnt = 0usize;
+        let mut susp_cnt = 0usize;
+
+        if let Some(level) = form_0_to_5 {
+            let (form_score, form_tier, rating, morale_score): (i32, u8, f32, i32) = match level.clamp(0, 5) {
+                0 => (25, 0, 4.5, 20),
+                1 => (42, 1, 5.2, 38),
+                2 => (52, 2, 5.8, 52),
+                3 => (60, 2, 6.5, 65),
+                4 => (68, 3, 7.8, 82),
+                _ => (100, 4, 9.5, 100), // 5 = 状态火热 (Excellent > 70, tier=4) + 士气拉满
+            };
+
+            // 1. PlayerFormManager: *(PFM + 0x1C0) -> node { teamid, beg @ +0x08, end @ +0x10 }, stride 0x78
+            if let Some(pfm) = self.form_mgr {
+                if let Ok(node) = p.read::<u64>(pfm + 0x1C0) {
+                    if is_valid_ptr(node) {
+                        let beg = p.read::<u64>(node as usize + 0x08).unwrap_or(0);
+                        let end = p.read::<u64>(node as usize + 0x10).unwrap_or(0);
+                        if is_valid_ptr(beg) && end > beg && (end - beg) <= 200 * 0x78 {
+                            let n = ((end - beg) as usize) / 0x78;
+                            for i in 0..n {
+                                let addr = beg as usize + i * 0x78;
+                                let pid = p.read::<i32>(addr).unwrap_or(-1);
+                                if pid <= 0 {
+                                    continue;
+                                }
+                                if target_pid.is_some_and(|want| want != pid as u32) {
+                                    continue;
+                                }
+                                if p.write::<i32>(addr + 0x04, form_score).is_ok() {
+                                    let _ = p.write::<u8>(addr + 0x08, form_tier);
+                                    for r in 0..10usize {
+                                        let _ = p.write::<f32>(addr + 0x0C + r * 4, rating);
+                                    }
+                                    form_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. PlayerMoraleManager: PMM + 0x528 = beg, +0x530 = end, stride 0x60
+            if let Some(pmm) = self.morale_mgr {
+                let beg = p.read::<u64>(pmm + 0x528).unwrap_or(0);
+                let end = p.read::<u64>(pmm + 0x530).unwrap_or(0);
+                if is_valid_ptr(beg) && end > beg && (end - beg) <= 200 * 0x60 {
+                    let n = ((end - beg) as usize) / 0x60;
+                    for i in 0..n {
+                        let addr = beg as usize + i * 0x60;
+                        let pid = p.read::<i32>(addr).unwrap_or(-1);
+                        if pid <= 0 {
+                            continue;
+                        }
+                        if target_pid.is_some_and(|want| want != pid as u32) {
+                            continue;
+                        }
+                        let mut ok = true;
+                        for off in [0x18usize, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x34] {
+                            ok &= p.write::<i32>(addr + off, morale_score).is_ok();
+                        }
+                        let _ = p.write::<f32>(addr + 0x30, morale_score as f32);
+                        let _ = p.write::<f32>(addr + 0x38, morale_score as f32);
+                        if ok {
+                            morale_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if heal_and_clear {
+            // 3. FitnessManager: FM + 0x6C30 = beg, +0x6C38 = end, stride 0x14 (pid, -1, inj_date, inj_id, sev, energy)
+            if let Some(fm) = self.fitness_mgr {
+                let beg = p.read::<u64>(fm + 0x6C30).unwrap_or(0);
+                let end = p.read::<u64>(fm + 0x6C38).unwrap_or(0);
+                if is_valid_ptr(beg) && end > beg && (end - beg) <= 6000 * 0x14 {
+                    let n = ((end - beg) as usize) / 0x14;
+                    for i in 0..n {
+                        let addr = beg as usize + i * 0x14;
+                        let pid = p.read::<i32>(addr).unwrap_or(-1);
+                        if pid <= 0 {
+                            continue;
+                        }
+                        let pid_u = pid as u32;
+                        let matched = match target_pid {
+                            Some(want) => want == pid_u,
+                            None => squad_pids.contains(&pid_u),
+                        };
+                        if !matched {
+                            continue;
+                        }
+                        let _ = p.write::<i32>(addr + 0x08, 20080101);
+                        let _ = p.write::<u8>(addr + 0x0C, 0);
+                        let _ = p.write::<u8>(addr + 0x0D, 0);
+                        if p.write::<u8>(addr + 0x0E, 100).is_ok() {
+                            fit_cnt += 1;
+                        }
+                    }
+                }
+            }
+
+            // 4. SuspensionManager: SM + 0x18 = beg, +0x20 = end, stride 0x10 (pid, teamid, count, comp_id)
+            if let Some(sm) = self.suspension_mgr {
+                let beg = p.read::<u64>(sm + 0x18).unwrap_or(0);
+                let end = p.read::<u64>(sm + 0x20).unwrap_or(0);
+                if is_valid_ptr(beg) && end > beg && (end - beg) <= 6000 * 0x10 {
+                    let n = ((end - beg) as usize) / 0x10;
+                    for i in 0..n {
+                        let addr = beg as usize + i * 0x10;
+                        let pid = p.read::<i32>(addr).unwrap_or(-1);
+                        let tid = p.read::<i32>(addr + 4).unwrap_or(-1);
+                        let cnt_val = p.read::<i32>(addr + 8).unwrap_or(0);
+                        if cnt_val == 0 {
+                            continue;
+                        }
+                        let matched = match target_pid {
+                            Some(want) => pid > 0 && want == pid as u32,
+                            None => {
+                                team_id.is_some_and(|ct| ct == tid)
+                                    || (pid > 0 && squad_pids.contains(&(pid as u32)))
+                            }
+                        };
+                        if matched && p.write::<i32>(addr + 8, 0).is_ok() {
+                            susp_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        (form_cnt, morale_cnt, fit_cnt, susp_cnt)
+    }
 }
 
 fn resolve_service_mgr_ptr(p: &GameProcess) -> Option<usize> {
@@ -1265,6 +1454,23 @@ impl PlayerCatalog {
             }
         }
 
+        if patch.form.is_some() || patch.heal_and_clear_cards {
+            if let Some(cm) = CareerLiveManagers::resolve(p) {
+                let empty_set = HashSet::new();
+                let (fc, mc, fitc, sc) = cm.apply_form_morale_heal(
+                    p,
+                    Some(player_id),
+                    None,
+                    &empty_set,
+                    patch.form,
+                    patch.heal_and_clear_cards,
+                );
+                if fc > 0 || mc > 0 || fitc > 0 || sc > 0 {
+                    changes.push(format!("生涯实时同步(状态:{fc}/士气:{mc}/体能伤病:{fitc}/停赛:{sc})"));
+                }
+            }
+        }
+
         if changes.is_empty() {
             bail!("未勾选任何要写入内存的修改项");
         }
@@ -1391,7 +1597,20 @@ impl PlayerCatalog {
                     }
                 }
             }
-            summary.push(format!("{team_name} 全队 {} 人已直接写入内存", indices.len()));
+            let mut live_note = String::new();
+            if batch.team_max_form_and_heal {
+                if let Some(cm) = CareerLiveManagers::resolve(p) {
+                    let squad_pids: HashSet<u32> = indices.iter().map(|&i| self.players[i].player_id).collect();
+                    let (fc, mc, fitc, sc) =
+                        cm.apply_form_morale_heal(p, None, Some(team_id), &squad_pids, Some(5), true);
+                    live_note = format!(
+                        " | 生涯实时状态火热={fc}人, 士气拉满={mc}人, 满体能治愈={fitc}人, 清牌={sc}条 (切一下阵容页即刷新)"
+                    );
+                } else {
+                    live_note = " | ⚠️ 未检测到实时生涯管理器(请确认已进入生涯模式主界面)".into();
+                }
+            }
+            summary.push(format!("{team_name} 全队 {} 人已直接写入内存{live_note}", indices.len()));
         }
 
         // 2. 青训学院全员潜力 99 (career_youthplayers + players)
