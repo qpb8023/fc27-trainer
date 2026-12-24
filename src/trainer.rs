@@ -2126,6 +2126,11 @@ impl Trainer {
         let p = self.proc()?;
         catalog.undo_last_transfer_batch(&p)
     }
+
+    pub fn rebuild_tdb_transfer_indexes(&self, catalog: &PlayerCatalog) -> Result<String> {
+        let p = self.proc()?;
+        catalog.rebuild_transfer_indexes(&p)
+    }
 }
 
 impl Drop for Trainer {

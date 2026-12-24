@@ -190,6 +190,166 @@ impl TdbTable {
         p.write::<u64>(addr, updated)?;
         Ok(clamped)
     }
+
+    /// 重建 EA TDB 内存表的红黑树索引 (`raw_table + 0x18`)。
+    /// `teamplayerlinks` 带有按 `(teamid 降序, playerid 降序)` 排序的 2 键红黑树索引，
+    /// `playerloans` 带有按 `(playerid 降序)` 排序的 1 键红黑树索引；
+    /// 直接改写 `record_buf` 中的外键后必须同步重建该红黑树，游戏查询 `WHERE teamid = X` 才会立刻返回新转会球员。
+    pub fn rebuild_rb_index(&self, p: &GameProcess, key_fields: &[&str]) -> Result<usize> {
+        let idx_ptr: u64 = p.read(self.raw_table_addr + 0x18)?;
+        if !is_valid_ptr(idx_ptr) {
+            return Ok(0);
+        }
+        let mut hdr = [0u8; 0x80];
+        p.read_bytes(idx_ptr as usize, &mut hdr)?;
+
+        let owner_raw = u64::from_le_bytes(hdr[0x00..0x08].try_into().unwrap());
+        if owner_raw as usize != self.raw_table_addr {
+            bail!("表 {} 索引头 owner 不匹配 ({owner_raw:#X})", self.name);
+        }
+        let node_count = u32::from_le_bytes(hdr[0x20..0x24].try_into().unwrap()) as usize;
+        let root_ptr = u64::from_le_bytes(hdr[0x30..0x38].try_into().unwrap());
+        let pool_base = u64::from_le_bytes(hdr[0x48..0x50].try_into().unwrap());
+        let pool_end = u64::from_le_bytes(hdr[0x50..0x58].try_into().unwrap());
+        let node_size = u32::from_le_bytes(hdr[0x58..0x5C].try_into().unwrap()) as usize;
+        let num_keys = hdr[0x68] as usize;
+
+        if node_count == 0 || !is_valid_ptr(root_ptr) {
+            return Ok(0);
+        }
+        if num_keys == 0 || num_keys > 2 || key_fields.len() < num_keys {
+            return Ok(0);
+        }
+        let min_node_size = 0x20 + num_keys * 8;
+        if node_size < min_node_size || node_size > 128 {
+            bail!("表 {} 索引节点大小异常 ({node_size})", self.name);
+        }
+        if !is_valid_ptr(pool_base) || pool_end <= pool_base || (pool_end - pool_base) > 32 * 1024 * 1024 {
+            bail!("表 {} 索引节点池范围无效", self.name);
+        }
+
+        let f0 = self.field(key_fields[0])?;
+        let f1 = if num_keys >= 2 { Some(self.field(key_fields[1])?) } else { None };
+        let rows_buf = self.read_all_rows(p)?;
+
+        let pool_len = (pool_end - pool_base) as usize;
+        let mut pool = vec![0u8; pool_len];
+        p.read_bytes(pool_base as usize, &mut pool)?;
+
+        // DFS 收集当前红黑树中所有活跃节点（绝不触碰空闲链表节点）
+        struct LiveNode {
+            addr: u64,
+            row_idx: u32,
+            k0: u32,
+            k1: u32,
+        }
+        let mut nodes: Vec<LiveNode> = Vec::with_capacity(node_count);
+        let mut stack: Vec<u64> = Vec::with_capacity(64);
+        stack.push(root_ptr);
+        while let Some(cur) = stack.pop() {
+            if cur < pool_base || cur + (node_size as u64) > pool_end {
+                bail!("表 {} 索引节点指针越出池范围 ({cur:#X})", self.name);
+            }
+            if nodes.len() > node_count {
+                bail!("表 {} 索引遍历检测到环路", self.name);
+            }
+            let off = (cur - pool_base) as usize;
+            let left = u64::from_le_bytes(pool[off..off + 8].try_into().unwrap());
+            let right = u64::from_le_bytes(pool[off + 8..off + 16].try_into().unwrap());
+            let row_idx = u32::from_le_bytes(pool[off + 0x18..off + 0x1C].try_into().unwrap());
+            let (k0, k1) = if (row_idx as usize) < self.total_records {
+                let v0 = Self::get_int_local(&rows_buf, self.record_size, row_idx as usize, f0)
+                    .wrapping_sub(f0.min_val) as u32;
+                let v1 = f1
+                    .map(|f| {
+                        Self::get_int_local(&rows_buf, self.record_size, row_idx as usize, f)
+                            .wrapping_sub(f.min_val) as u32
+                    })
+                    .unwrap_or(0);
+                (v0, v1)
+            } else {
+                let v0 = u32::from_le_bytes(pool[off + 0x20..off + 0x24].try_into().unwrap());
+                let v1 = if num_keys >= 2 {
+                    u32::from_le_bytes(pool[off + 0x28..off + 0x2C].try_into().unwrap())
+                } else {
+                    0
+                };
+                (v0, v1)
+            };
+            nodes.push(LiveNode { addr: cur, row_idx, k0, k1 });
+            if right != 0 {
+                stack.push(right);
+            }
+            if left != 0 {
+                stack.push(left);
+            }
+        }
+        if nodes.len() != node_count {
+            bail!(
+                "表 {} 索引活跃节点数校验不一致 (遍历={}, 表头={})",
+                self.name,
+                nodes.len(),
+                node_count
+            );
+        }
+
+        // 按 EA TDB 原生降序排序：(key0 DESC, key1 DESC, row_idx ASC)
+        nodes.sort_unstable_by(|a, b| {
+            b.k0.cmp(&a.k0)
+                .then_with(|| b.k1.cmp(&a.k1))
+                .then_with(|| a.row_idx.cmp(&b.row_idx))
+        });
+
+        // 在原节点地址上原位构造严格满足红黑树全部性质的完全平衡树：
+        // 深度 0..max_depth-1 全黑 (color=0)，最底层深度 max_depth (若 >0) 全红 (color=1)
+        let max_depth = (usize::BITS - 1 - nodes.len().leading_zeros()) as u32;
+        fn build(
+            nodes: &[LiveNode],
+            lo: usize,
+            hi: usize,
+            parent: u64,
+            depth: u32,
+            max_depth: u32,
+            num_keys: usize,
+            pool_base: u64,
+            pool: &mut [u8],
+        ) -> u64 {
+            if lo >= hi {
+                return 0;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let n = &nodes[mid];
+            let left = build(nodes, lo, mid, n.addr, depth + 1, max_depth, num_keys, pool_base, pool);
+            let right = build(
+                nodes,
+                mid + 1,
+                hi,
+                n.addr,
+                depth + 1,
+                max_depth,
+                num_keys,
+                pool_base,
+                pool,
+            );
+            let color: u64 = if depth == max_depth && max_depth > 0 { 1 } else { 0 };
+            let off = (n.addr - pool_base) as usize;
+            pool[off..off + 8].copy_from_slice(&left.to_le_bytes());
+            pool[off + 8..off + 16].copy_from_slice(&right.to_le_bytes());
+            pool[off + 16..off + 24].copy_from_slice(&(parent | color).to_le_bytes());
+            pool[off + 24..off + 28].copy_from_slice(&n.row_idx.to_le_bytes());
+            pool[off + 32..off + 36].copy_from_slice(&n.k0.to_le_bytes());
+            if num_keys >= 2 {
+                pool[off + 40..off + 44].copy_from_slice(&n.k1.to_le_bytes());
+            }
+            n.addr
+        }
+
+        let new_root = build(&nodes, 0, nodes.len(), 0, 0, max_depth, num_keys, pool_base, &mut pool);
+        // 一次性写回节点池并更新 root 指针（空闲链表节点保持原样未改动）
+        p.write_bytes(pool_base as usize, &pool)?;
+        p.write::<u64>(idx_ptr as usize + 0x30, new_root)?;
+        Ok(nodes.len())
+    }
 }
 
 #[allow(dead_code)]
@@ -2668,7 +2828,25 @@ impl PlayerCatalog {
             let _ = CareerLiveManagers::trigger_dom_refresh(p);
         }
 
+        // 6. 关键：原位重建 teamplayerlinks 与 playerloans 的红黑树索引，让游戏内阵容/球队管理立即查到新转会球员！
+        let mut idx_note = String::new();
+        if let Some(lt) = self.links_table.as_ref() {
+            match lt.rebuild_rb_index(p, &["teamid", "playerid"]) {
+                Ok(n) if n > 0 => idx_note = format!("已同步重建球队索引({n}节点)"),
+                Ok(_) => {}
+                Err(e) => idx_note = format!("⚠️ 索引同步失败: {e}"),
+            }
+        }
+        if loans_cleared > 0 {
+            if let Some(loans) = self.loans_table.as_ref() {
+                let _ = loans.rebuild_rb_index(p, &["playerid"]);
+            }
+        }
+
         let mut notes = Vec::new();
+        if !idx_note.is_empty() {
+            notes.push(idx_note);
+        }
         if skipped_same > 0 {
             notes.push(format!("跳过已在目标队 {skipped_same} 人"));
         }
@@ -2688,6 +2866,31 @@ impl PlayerCatalog {
         };
         Ok(format!(
             "🚚 批量转会成功！已将 {transferred} 名球员转会至 {target_team_name} (ID {target_team_id}){extra} — 切换阵容/球队管理页即可刷新显示，支持一键撤销"
+        ))
+    }
+
+    /// 手动重建 teamplayerlinks 与 playerloans 的 TDB 内存红黑树索引
+    pub fn rebuild_transfer_indexes(&self, p: &GameProcess) -> Result<String> {
+        let mut parts = Vec::new();
+        if let Some(lt) = self.links_table.as_ref() {
+            let n = lt.rebuild_rb_index(p, &["teamid", "playerid"])?;
+            if n > 0 {
+                parts.push(format!("teamplayerlinks({n}节点)"));
+            }
+        }
+        if let Some(loans) = self.loans_table.as_ref() {
+            let n = loans.rebuild_rb_index(p, &["playerid"])?;
+            if n > 0 {
+                parts.push(format!("playerloans({n}节点)"));
+            }
+        }
+        if parts.is_empty() {
+            return Ok("当前 TDB 表无需重建索引".into());
+        }
+        let _ = CareerLiveManagers::trigger_dom_refresh(p);
+        Ok(format!(
+            "🔧 已重建内存 TDB 红黑树索引 [{}] — 游戏内切换一下阵容/球队管理页即可立刻看到全部转会球员！",
+            parts.join(", ")
         ))
     }
 
@@ -2711,6 +2914,15 @@ impl PlayerCatalog {
         restore_rows(self.teamsheets_table.as_ref(), &undo.sheet_rows);
         restore_rows(self.default_teamsheets_table.as_ref(), &undo.def_sheet_rows);
         restore_rows(self.loans_table.as_ref(), &undo.loan_rows);
+
+        if let Some(lt) = self.links_table.as_ref() {
+            let _ = lt.rebuild_rb_index(p, &["teamid", "playerid"]);
+        }
+        if !undo.loan_rows.is_empty() {
+            if let Some(loans) = self.loans_table.as_ref() {
+                let _ = loans.rebuild_rb_index(p, &["playerid"]);
+            }
+        }
 
         for (idx, old_tid, old_team_name) in undo.player_meta {
             if let Some(pl) = self.players.get_mut(idx) {

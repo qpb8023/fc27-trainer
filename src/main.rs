@@ -1598,7 +1598,19 @@ impl TrainerApp {
                     this.execute_batch_transfer();
                     cx.notify();
                 })),
-            );
+            )
+            .child(button("xfer_reidx", "🔧 重建转会索引", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    if this.ensure_catalog_loaded() {
+                        let r = match this.catalog.as_ref() {
+                            Some(cat) => this.trainer.rebuild_tdb_transfer_indexes(cat),
+                            None => Err(anyhow::anyhow!("内存数据库未就绪")),
+                        };
+                        this.report(r);
+                    }
+                    cx.notify();
+                },
+            )));
         if let Some((undo_n, undo_club)) = undo_info {
             xfer_action_row = xfer_action_row.child(
                 button(
