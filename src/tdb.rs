@@ -18,7 +18,7 @@
 //!         -> +0x82: u8  num_raw_fields
 //!         -> +0x84 + field_idx * 0x10: col_type (u32), bit_offset (u32), ..., bit_depth (u32 @ +0x0C)
 
-use crate::config::{Config, ALL_34_PLAYER_ATTRS};
+use crate::config::{classify_player_origin, Config, PlayerOrigin, ALL_34_PLAYER_ATTRS};
 use crate::process::GameProcess;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -1105,7 +1105,9 @@ pub struct TdbPlayer {
     pub team_name: String,
     pub overall: i32,
     pub potential: i32,
-    pub skill_moves: i32, // 0..4 (显示为 +1★)
+    pub height: i32,          // 身高 (cm)
+    pub origin: PlayerOrigin, // 来源分类：传奇 / 英雄 / 名人堂 / EA 现役
+    pub skill_moves: i32,     // 0..4 (显示为 +1★)
     pub weak_foot: i32,   // 1..5
     pub form: i32,        // 0..5 (teamplayerlinks.form)
     pub injury: i32,      // 0 = 健康
@@ -1632,6 +1634,7 @@ impl PlayerCatalog {
         let f_cn = pt.field("commonnameid").ok();
         let f_ovr = pt.field("overallrating").ok();
         let f_pot = pt.field("potential").ok();
+        let f_height = pt.field("height").ok();
         let f_sm = pt.field("skillmoves").ok();
         let f_wf = pt.field("weakfootabilitytypecode").ok();
         let f_bd = pt.field("birthdate").ok();
@@ -1693,6 +1696,10 @@ impl PlayerCatalog {
 
             let overall = f_ovr.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
             let potential = f_pot.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
+            let height = f_height
+                .map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f))
+                .unwrap_or(0);
+            let origin = classify_player_origin(pid_u, edited_names.contains_key(&pid_u), overall);
             let skill_moves = f_sm.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
             let weak_foot = f_wf.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
             let birthdate = f_bd.map(|f| TdbTable::get_int_local(&pbuf, pt.record_size, row, f)).unwrap_or(0);
@@ -1717,9 +1724,20 @@ impl PlayerCatalog {
             });
 
             let search_key = if team_id == FREE_AGENTS_TEAM_ID || team_id == 0 {
-                format!("{} 自由球员 free agents {}", full_name.to_lowercase(), pid_u)
+                format!(
+                    "{} {} 自由球员 free agents {}",
+                    full_name.to_lowercase(),
+                    origin.search_tag(),
+                    pid_u
+                )
             } else {
-                format!("{} {} {}", full_name.to_lowercase(), team_name.to_lowercase(), pid_u)
+                format!(
+                    "{} {} {} {}",
+                    full_name.to_lowercase(),
+                    origin.search_tag(),
+                    team_name.to_lowercase(),
+                    pid_u
+                )
             };
             players.push(TdbPlayer {
                 row_index: row,
@@ -1731,6 +1749,8 @@ impl PlayerCatalog {
                 team_name,
                 overall,
                 potential,
+                height,
+                origin,
                 skill_moves,
                 weak_foot,
                 form,
@@ -2781,11 +2801,17 @@ impl PlayerCatalog {
             self.players[idx].team_id = target_team_id;
             self.players[idx].team_name = target_team_name.clone();
             self.players[idx].search_key = if is_to_fa {
-                format!("{} 自由球员 free agents {}", self.players[idx].name.to_lowercase(), pid)
+                format!(
+                    "{} {} 自由球员 free agents {}",
+                    self.players[idx].name.to_lowercase(),
+                    self.players[idx].origin.search_tag(),
+                    pid
+                )
             } else {
                 format!(
-                    "{} {} {}",
+                    "{} {} {} {}",
                     self.players[idx].name.to_lowercase(),
+                    self.players[idx].origin.search_tag(),
                     target_team_name.to_lowercase(),
                     pid
                 )
@@ -2929,11 +2955,17 @@ impl PlayerCatalog {
                 pl.team_id = old_tid;
                 pl.team_name = old_team_name.clone();
                 pl.search_key = if old_tid == FREE_AGENTS_TEAM_ID || old_tid == 0 {
-                    format!("{} 自由球员 free agents {}", pl.name.to_lowercase(), pl.player_id)
+                    format!(
+                        "{} {} 自由球员 free agents {}",
+                        pl.name.to_lowercase(),
+                        pl.origin.search_tag(),
+                        pl.player_id
+                    )
                 } else {
                     format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
                         pl.name.to_lowercase(),
+                        pl.origin.search_tag(),
                         old_team_name.to_lowercase(),
                         pl.player_id
                     )

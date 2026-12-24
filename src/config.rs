@@ -235,3 +235,321 @@ pub const ALL_34_PLAYER_ATTRS: &[&str] = &[
     "gkpositioning",
     "gkreflexes",
 ];
+
+/// 球员来源分类（区分传奇 Icon / 英雄 Hero / 名人堂 HOF / EA 现役）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerOrigin {
+    Icon,
+    Hero,
+    Hof,
+    Standard,
+}
+
+impl PlayerOrigin {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Icon => "传奇",
+            Self::Hero => "英雄",
+            Self::Hof => "名人堂",
+            Self::Standard => "EA",
+        }
+    }
+
+    pub fn search_tag(self) -> &'static str {
+        match self {
+            Self::Icon => "传奇 icon",
+            Self::Hero => "英雄 hero",
+            Self::Hof => "名人堂 hof",
+            Self::Standard => "ea 现役",
+        }
+    }
+}
+
+/// FC27_HOF16 专属 21 名名人堂 (HOF / 邪典球星) 球员 ID（严格升序）
+const HOF_PLAYER_IDS: &[u32] = &[
+    155885, // Aiden McGeady
+    156321, // Adebayo Akinfenwa
+    164859, // Theo Walcott
+    164994, // Jakub Blaszczykowski
+    167905, // Antonio Valencia
+    169051, // Fredy Guarin
+    169721, // Micah Richards
+    170369, // Giovani dos Santos
+    170733, // Gervinho
+    172049, // Eljero Elia
+    176944, // Marouane Fellaini
+    178322, // Miguel Layun
+    179527, // Loic Remy
+    179944, // David Luiz
+    180175, // Alexandre Pato
+    186627, // Mario Balotelli
+    188428, // Seydou Doumbia
+    189362, // Hulk
+    199835, // Emmanuel Emenike
+    203551, // Alessandro Florenzi
+    204550, // Victor Ibarbo
+];
+
+/// EA SPORTS FC 官方传奇 (Icons) 球员 ID 表（严格升序）
+const ICON_PLAYER_IDS: &[u32] = &[
+    41,     // Iniesta
+    51,     // Alan Shearer
+    240,    // Roy Keane
+    246,    // Paul Scholes
+    250,    // David Beckham
+    488,    // Oliver Kahn
+    1041,   // Javier Zanetti
+    1088,   // Alessandro Nesta
+    1114,   // Roberto Baggio
+    1116,   // Marcel Desailly
+    1179,   // Gianluigi Buffon
+    1183,   // Fabio Cannavaro
+    1201,   // Gianfranco Zola
+    1238,   // Francesco Totti
+    1397,   // Zinedine Zidane
+    1605,   // Robert Pires
+    1615,   // Lilian Thuram
+    1620,   // Emmanuel Petit
+    1625,   // Thierry Henry
+    1668,   // Claude Makelele
+    4231,   // Rivaldo
+    4833,   // Hristo Stoichkov
+    5003,   // Cafu
+    5419,   // Michael Owen
+    5471,   // Frank Lampard
+    5479,   // Casillas
+    5589,   // Luis Figo
+    6235,   // Pavel Nedved
+    7289,   // Rio Ferdinand
+    7512,   // Hernan Crespo
+    7763,   // Andrea Pirlo
+    9676,   // Samuel Eto'o
+    10264,  // Ruud van Nistelrooy
+    10535,  // Xavi
+    13128,  // Andriy Shevchenko
+    13743,  // Steven Gerrard
+    23174,  // Juan Roman Riquelme
+    28130,  // Ronaldinho
+    31432,  // Didier Drogba
+    34079,  // Ashley Cole
+    37576,  // Ronaldo
+    41236,  // Zlatan Ibrahimovic
+    45197,  // Xabi Alonso
+    45661,  // Raul
+    45674,  // Michael Essien
+    48940,  // Petr Cech
+    49369,  // Fernando Torres
+    51539,  // Edwin van der Sar
+    54050,  // Wayne Rooney
+    71557,  // Gareth Bale
+    71587,  // Marinette Pichon
+    71608,  // Julie Foudy
+    77676,  // Steffi Jones
+    77790,  // Sissi
+    82092,  // Mario Kempes
+    82094,  // Geoff Hurst
+    120533, // Pepe
+    121939, // Philipp Lahm
+    121944, // Bastian Schweinsteiger
+    138449, // Kaka
+    138956, // Giorgio Chiellini
+    140601, // Nemanja Vidic
+    153079, // Sergio Aguero
+    156353, // Luis Hernandez
+    156616, // Franck Ribery
+    161840, // Fernando Hierro
+    162895, // Cesc Fabregas
+    166124, // Gheorghe Hagi
+    166149, // Hugo Sanchez
+    166691, // Zico
+    166906, // Franco Baresi
+    167135, // Carlos Alberto
+    167198, // Eric Cantona
+    167680, // Ronald Koeman
+    168473, // Franz Beckenbauer
+    168542, // David Silva
+    176676, // Marcelo
+    182521, // Toni Kroos
+    190042, // Diego Armando Maradona
+    190044, // Bobby Moore
+    190045, // Johan Cruyff
+    190046, // Socrates
+    190048, // Gerd Muller
+    191190, // Rivellino
+    191208, // Cha Bum Kun
+    191695, // Emilio Butragueno
+    192181, // Marco van Basten
+    192190, // Dunga
+    201535, // Raphael Varane
+    214098, // Frank Rijkaard
+    214100, // Ruud Gullit
+    214267, // Gary Lineker
+    214649, // Davor Suker
+    221162, // Gabriel Batistuta
+    221199, // Paolo Rossi
+    222000, // Michael Laudrup
+    226293, // Nadine Angerer
+    226301, // Alex Morgan
+    226330, // Tobin Heath
+    226359, // Christine Sinclair
+    226369, // Lotta Schelin
+    226764, // George Best
+    226895, // Formiga
+    226975, // Caroline Seger
+    227002, // Aya Miyama
+    227006, // Homare Sawa
+    227263, // Kelly Smith
+    227324, // Camille Abily
+    230025, // Bobby Charlton
+    237067, // Pele
+    238382, // Alessandro Del Piero
+    238384, // Carles Puyol
+    238388, // Dennis Bergkamp
+    238424, // Patrick Kluivert
+    238427, // Patrick Vieira
+    238428, // Peter Schmeichel
+    238430, // Roberto Carlos
+    238435, // Lothar Matthaus
+    238439, // Paolo Maldini
+    238443, // Laurent Blanc
+    239261, // Henrik Larsson
+    242510, // Miroslav Klose
+    242519, // Eusebio
+    243027, // Juan Sebastian Veron
+    243029, // Sol Campbell
+    243030, // Gennaro Gattuso
+    243075, // Karl-Heinz Rummenigge
+    247515, // John Barnes
+    247553, // Garrincha
+    247699, // Kenny Dalglish
+    247703, // Ian Rush
+    248146, // Ian Wright
+    250890, // Gianluca Zambrotta
+    254642, // Ferenc Puskas
+    262112, // Robin van Persie
+    268513, // Jairzinho
+    275243, // Mia Hamm
+    275276, // Birgit Prinz
+];
+
+/// EA SPORTS FC 官方英雄 (Heroes) 球员 ID 表（严格升序）
+const HERO_PLAYER_IDS: &[u32] = &[
+    27,     // Joe Cole
+    330,    // Robbie Keane
+    570,    // Jay-Jay Okocha
+    1025,   // Rui Costa
+    1551,   // Ludovic Giuly
+    1845,   // Ole Gunnar Solskjaer
+    3622,   // Ricardo Carvalho
+    5454,   // Bixente Lizarazu
+    5467,   // Jamie Carragher
+    5661,   // Fernando Morientes
+    5673,   // Jari Litmanen
+    5679,   // Nwankwo Kanu
+    5739,   // Tugay Kerimoglu
+    5740,   // Jaap Stam
+    6975,   // Freddie Ljungberg
+    7743,   // Landon Donovan
+    8348,   // Michel Salgado
+    8473,   // Tomas Rosicky
+    10704,  // Roy Makaay
+    10959,  // Pablo Aimar
+    15723,  // Dirk Kuyt
+    16254,  // Tim Howard
+    16619,  // Ivan Cordoba
+    19977,  // Sami Hyypia
+    20289,  // Yaya Toure
+    20775,  // Quaresma
+    21146,  // Michael Carrick
+    25420,  // Claudio Pizarro
+    25924,  // Capdevila
+    26709,  // Rafael Marquez
+    28765,  // Ze Roberto
+    30110,  // Dimitar Berbatov
+    39386,  // DaMarcus Beasley
+    44897,  // Jerzy Dudek
+    45574,  // Rafael Van der Vaart
+    46857,  // Morten Gamst Pedersen
+    47390,  // Gilberto Silva
+    50542,  // Jermain Defoe
+    50752,  // Ledley King
+    51257,  // Peter Crouch
+    51412,  // Tim Cahill
+    53302,  // Daniele De Rossi
+    77787,  // Ivan Zamorano
+    81644,  // Uli Hoeness
+    84415,  // Hege Riise
+    119152, // Kolo Toure
+    120274, // Antonio Di Natale
+    135455, // Maicon
+    137186, // Andrea Barzagli
+    138123, // Esteban Cambiasso
+    142754, // Javier Mascherano
+    150418, // Mario Gomez
+    155897, // Clint Dempsey
+    163631, // Leighton Baines
+    165239, // Samir Nasri
+    166676, // Rudi Voller
+    167134, // Jean-Pierre Papin
+    167425, // Abedi Pele
+    168886, // Sami Al Jaber
+    170890, // Blaise Matuidi
+    171833, // Daniel Sturridge
+    171877, // Marek Hamsik
+    173210, // Claudio Marchisio
+    181783, // Mario Mandzukic
+    183277, // Eden Hazard
+    184943, // Ramires
+    191694, // Jorge Campos
+    191972, // David Ginola
+    214101, // Paulo Futre
+    215732, // Oliver Bierhoff
+    224458, // Diogo Jota
+    226306, // Celia Sasic
+    226307, // Simone Laudehr
+    226362, // Louisa Necib
+    226373, // Nadine Kessler
+    227261, // Alex Scott
+    227262, // Jill Scott
+    227270, // Ellen White
+    227271, // Fara Williams
+    227315, // Laura Georges
+    233700, // Gianluca Vialli
+    242625, // Hidetoshi Nakata
+    251483, // Vincent Kompany
+    261593, // Jurgen Kohler
+    262271, // Diego Milito
+    262285, // Guti
+    266473, // Park Ji Sung
+    266690, // Lucio
+    266691, // Diego Forlan
+    266694, // Saeed Al Owairan
+    266801, // Harry Kewell
+    267275, // Yuki Nagasato
+    273812, // Steve McManaman
+    274750, // Wesley Sneijder
+    274966, // Carlos Tevez
+    274967, // John Arne Riise
+    275049, // Enzo Francescoli
+    275092, // Sonia Bompastor
+];
+
+pub fn classify_player_origin(pid: u32, in_edited: bool, overall: i32) -> PlayerOrigin {
+    if HOF_PLAYER_IDS.binary_search(&pid).is_ok() {
+        return PlayerOrigin::Hof;
+    }
+    if ICON_PLAYER_IDS.binary_search(&pid).is_ok() {
+        return PlayerOrigin::Icon;
+    }
+    if HERO_PLAYER_IDS.binary_search(&pid).is_ok() {
+        return PlayerOrigin::Hero;
+    }
+    // 兼容其他第三方传奇/英雄阵容补丁（editedplayernames 中的非青训自定义传奇/英雄）
+    if in_edited && pid < 400_000 {
+        if overall >= 88 {
+            return PlayerOrigin::Icon;
+        }
+        return PlayerOrigin::Hero;
+    }
+    PlayerOrigin::Standard
+}
