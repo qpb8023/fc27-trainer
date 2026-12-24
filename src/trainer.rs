@@ -120,7 +120,10 @@ pub struct Trainer {
     skill_backup: Vec<(usize, i32, Option<(usize, i32)>)>,
     // 局内 PlayStyles / PlayStyle+ 备份: pdata_addr -> 原始 47 字节 (pdata+0x1C4..+0x1F2)
     playstyle_backup: HashMap<usize, [u8; 47]>,
+    // 疯狗逼抢模式原始字节备份: Vec<(addr, orig_bytes)>，关闭时 100% 精确还原
+    mad_dog_backup: Vec<(usize, Vec<u8>)>,
     // Cat 1 进阶玩法状态追踪
+    pub mad_dog_press_enabled: bool,
     pub bench_9_enabled: bool,
     pub unlock_transfers_enabled: bool,
     pub squad_cap_expanded: bool,
@@ -167,6 +170,8 @@ impl Trainer {
             ctrl_fatigue_flag_backup: None,
             skill_backup: Vec::new(),
             playstyle_backup: HashMap::new(),
+            mad_dog_backup: Vec::new(),
+            mad_dog_press_enabled: false,
             bench_9_enabled: false,
             unlock_transfers_enabled: false,
             squad_cap_expanded: false,
@@ -341,6 +346,7 @@ impl Trainer {
         let _ = self.set_disabled_goals(false, false);
         let _ = self.set_golden_goal(false, false);
         let _ = self.set_goal_value(1, 1);
+        let _ = self.set_mad_dog_press(false);
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_unlock_transfers(false);
@@ -365,6 +371,7 @@ impl Trainer {
         let _ = self.set_clock_speed(1.0);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
+        let _ = self.set_mad_dog_press(false);
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_fatigue_multiplier(1.0);
@@ -1960,6 +1967,169 @@ impl Trainer {
         let p = self.proc.as_ref()?;
         let md = get_match_data(p, self.gameplay_ptr_addr).ok()?;
         p.read::<i32>(md + 0xFF34).ok()
+    }
+
+    // ============================================================
+    // 20. 疯狗逼抢模式 (AttribDBRuntime_gameplayattribdb + DebugFlags+0xE80)
+    //     - 全队逼抢 TeamPress: 持续 9999s 永不耗尽、0.01s 瞬满冷却、0s 延迟、丢球第0秒拉满紧逼、
+    //       抢断后再丢球不自动关闭、开启半场双人死盯包夹、零距离贴身、双人冲刺速度 1.0x
+    //     - 协防 Contain (RB/R1) & 双人局部围抢 PartialTeamPress (双击 RB/R1):
+    //       持续 999s 永不脱力、0s 冷却惩罚、全速追击 (1.0x)、零距离贴脸死缠
+    //     - AI 自动主动上抢 (AutoTackle):
+    //       DebugFlags+0xE80 = 1 (lxSetAiAllowAutoTackleOverride) +
+    //       Tackle_AutoTackle_RestrictedToUser = 0 + 丢球瞬间0延迟反抢
+    //     - 全部写入前精确备份原字节，关闭/重置/断开时 100% 原样恢复
+    // ============================================================
+    pub fn set_mad_dog_press(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            let n = self.mad_dog_backup.len();
+            for (addr, orig) in self.mad_dog_backup.drain(..).rev() {
+                let _ = p.write_bytes(addr, &orig);
+            }
+            self.mad_dog_press_enabled = false;
+            return Ok(if n > 0 {
+                format!("已关闭疯狗逼抢模式，已还原全部 {n} 项原始逼抢/协防/抢断参数")
+            } else {
+                "疯狗逼抢模式已关闭".into()
+            });
+        }
+        if self.mad_dog_press_enabled {
+            return Ok("疯狗逼抢模式已处于开启状态".into());
+        }
+
+        // 解析 Frostbite 全局 Gameplay Tuning 根节点: *(*0xC377010 + 0x08) = AttribDBRuntime_gameplayattribdb
+        let g = p
+            .read::<u64>(p.module_base + 0xC377010)
+            .ok()
+            .filter(|&v| is_valid_ptr(v))
+            .ok_or_else(|| anyhow!("未定位到 Gameplay Tuning 根节点 (请等待游戏加载完成)"))?;
+        let p1 = p
+            .read::<u64>(g as usize)
+            .ok()
+            .filter(|&v| is_valid_ptr(v))
+            .ok_or_else(|| anyhow!("Gameplay Tuning p1 为空"))?;
+        let p2 = p
+            .read::<u64>(p1 as usize + 0x08)
+            .ok()
+            .filter(|&v| is_valid_ptr(v))
+            .ok_or_else(|| anyhow!("AttribDBRuntime_gameplayattribdb 为空"))? as usize;
+
+        struct Patcher<'a> {
+            p: &'a GameProcess,
+            backup: Vec<(usize, Vec<u8>)>,
+        }
+        impl<'a> Patcher<'a> {
+            fn deref_tagged(&self, base_addr: usize, off: usize) -> Option<usize> {
+                let v = self.p.read::<u64>(base_addr + off).ok()? & !7;
+                is_valid_ptr(v).then_some(v as usize)
+            }
+            fn bytes(&mut self, addr: usize, data: &[u8]) {
+                let mut orig = vec![0u8; data.len()];
+                if self.p.read_bytes(addr, &mut orig).is_ok() && self.p.write_bytes(addr, data).is_ok() {
+                    self.backup.push((addr, orig));
+                }
+            }
+            fn f32(&mut self, addr: usize, val: f32) {
+                self.bytes(addr, &val.to_le_bytes());
+            }
+            fn i32(&mut self, addr: usize, val: i32) {
+                self.bytes(addr, &val.to_le_bytes());
+            }
+            fn u8(&mut self, addr: usize, val: u8) {
+                self.bytes(addr, &[val]);
+            }
+            fn curve_y(&mut self, schema: usize, field_off: usize, mut map_y: impl FnMut(f32) -> f32) {
+                let Some(cptr) = self.deref_tagged(schema, field_off) else { return };
+                let Ok(arr) = self.p.read::<u64>(cptr + 0x18) else { return };
+                if !is_valid_ptr4(arr) {
+                    return;
+                }
+                let cnt = self.p.read::<u32>(arr as usize - 4).unwrap_or(0) as usize;
+                if cnt == 0 || cnt > 32 {
+                    return;
+                }
+                for i in 0..cnt {
+                    let y_addr = arr as usize + i * 28 + 16;
+                    if let Ok(cur_y) = self.p.read::<f32>(y_addr) {
+                        let ny = map_y(cur_y);
+                        if (ny - cur_y).abs() > 1e-5 {
+                            self.f32(y_addr, ny);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pt = Patcher { p: &p, backup: Vec::with_capacity(64) };
+
+        // 1. gp_positioning (p2 + 0x038)
+        if let Some(pos_grp) = pt.deref_tagged(p2, 0x038) {
+            // 1a. gp_positioning_defense_general (+0x0A8): TeamPress 全队逼抢无冷却 + 永不耗尽 + 零延迟 + 双人包夹
+            if let Some(def_gen) = pt.deref_tagged(pos_grp, 0x0A8) {
+                pt.u8(def_gen + 0x0BD, 0); // teamPressDisactivateAfterPossessionGain = false
+                pt.u8(def_gen + 0x0BC, 0); // teamPressDisableDoubleManMarkingInDefenderHalf = false
+                pt.f32(def_gen + 0x0A4, 0.10); // DfMarkingDistWhenTeamPress (1.0 -> 0.10)
+                pt.f32(def_gen + 0x0A8, 0.0); // depthThresholdForAggressiveInterception (0.3 -> 0.0)
+                pt.f32(def_gen + 0x0B0, 1.0); // teamPressDefensiveTightnessReductionFactor (0.9 -> 1.0)
+                pt.curve_y(def_gen, 0x38, |y| if y > 1.0 { 9999.0 } else { y }); // Discharging 45s -> 9999s
+                pt.curve_y(def_gen, 0x68, |y| if y > 0.1 { 0.01 } else { y }); // Charging 100s..70s -> 0.01s
+                pt.curve_y(def_gen, 0x58, |_| 0.0); // DelaySinceDefending 2.0s -> 0.0s
+                pt.curve_y(def_gen, 0x80, |_| 1.0); // TightnessSinceDefending 第0秒即 1.0
+                pt.curve_y(def_gen, 0x88, |_| 1.0); // possessorDoubleTeamSpeedModifier 0.3x -> 1.0x
+            }
+
+            // 1b. gp_positioning_contain (+0x0C0): RB/R1 协防逼抢无限时长 + 零冷却 + 贴身
+            if let Some(contain) = pt.deref_tagged(pos_grp, 0x0C0) {
+                for off in [0x038, 0x040, 0x074, 0x078, 0x080, 0x084] {
+                    pt.f32(contain + off, 999.0);
+                }
+                for off in [0x058, 0x070] {
+                    pt.f32(contain + off, 0.0);
+                }
+                pt.f32(contain + 0x048, 0.5); // containMarkingTopRated (6.5 -> 0.5)
+                pt.f32(contain + 0x050, 0.8); // containMarkingLowRated (9.0 -> 0.8)
+            }
+
+            // 1c. gp_positioning_partialteampress (+0x128): 双击 RB/R1 双人围抢无限时长 + 零冷却 + 全速贴身
+            if let Some(ptp) = pt.deref_tagged(pos_grp, 0x128) {
+                pt.f32(ptp + 0x074, 0.0); // partialTeamPressCooldownMultiplier (1.0 -> 0.0)
+                for off in [0x058, 0x06C, 0x070, 0x084, 0x08C, 0x09C] {
+                    pt.f32(ptp + off, 999.0);
+                }
+                for off in [0x05C, 0x060, 0x064, 0x068, 0x088, 0x0A0] {
+                    pt.f32(ptp + off, 0.0);
+                }
+                pt.curve_y(ptp, 0x40, |_| 0.1); // DistCloseToGoal
+                pt.curve_y(ptp, 0x30, |_| 0.2); // DistFarFromGoal
+                pt.curve_y(ptp, 0x28, |_| 1.0); // MaxSpeedChasing (0.42 -> 1.0)
+                pt.curve_y(ptp, 0x38, |_| 1.0); // MaxSpeedGoalSide (0.40 -> 1.0)
+            }
+        }
+
+        // 2. gp_defense -> tackling (p2 + 0x138 -> +0x050): AI 队友自动主动上抢 + 零延迟反抢
+        if let Some(def_grp) = pt.deref_tagged(p2, 0x138) {
+            if let Some(tackle) = pt.deref_tagged(def_grp, 0x050) {
+                pt.u8(tackle + 0x1D8, 0); // Tackle_AutoTackle_RestrictedToUser = false
+                pt.f32(tackle + 0x130, 0.0); // Tackle_AutoTackle_PossessionDisabledTicks (30 -> 0)
+                pt.i32(tackle + 0x124, 0); // Tackle_EffortToAutoDelay (6 -> 0)
+            }
+        }
+
+        // 3. 若当前正在比赛中，同步打开 DebugFlags+0xE80 (lxSetAiAllowAutoTackleOverride)
+        if let Ok(dbg) = get_debug_flags(&p, self.gameplay_ptr_addr) {
+            pt.u8(dbg + 0xE80, 1);
+        }
+
+        if pt.backup.is_empty() {
+            bail!("未能定位到逼抢调优参数内存块");
+        }
+        let n = pt.backup.len();
+        self.mad_dog_backup = pt.backup;
+        self.mad_dog_press_enabled = true;
+        Ok(format!(
+            "🐕 疯狗逼抢模式已开启（已注入 {n} 项底层参数）！比赛内按十字键 ↓ ← 开启全队逼抢（现已永久生效无冷却/0延迟/半场双人包夹），按住或双击 RB(R1) 全速无限协防围抢，AI 队友主动上抢出脚！建议配合「我方无限体力[F2]」使用"
+        ))
     }
 
     // ============================================================

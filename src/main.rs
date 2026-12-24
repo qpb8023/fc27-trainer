@@ -1224,6 +1224,7 @@ impl TrainerApp {
 
         // 4. 进阶玩法 & 娱乐恶搞面板
         let no_err = self.trainer.no_kick_error;
+        let mad_dog = self.trainer.mad_dog_press_enabled;
         let shot_side = self.trainer.force_shot_side;
         let no_gk_rush = self.trainer.no_cpu_gk_rush;
         let pen_line = self.trainer.penalty_overlay;
@@ -1235,6 +1236,22 @@ impl TrainerApp {
         let gv_a = self.trainer.away_goal_val;
 
         let fun_row1 = row()
+            .child(
+                button(
+                    "mad_dog",
+                    if mad_dog {
+                        "🐕 疯狗逼抢(全队/协防无冷却+全速贴身+AI自动抢)：开启"
+                    } else {
+                        "🐕 疯狗逼抢(全队/协防无冷却+全速贴身+AI自动抢)"
+                    },
+                    mad_dog,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_mad_dog_press(!mad_dog);
+                    this.report(r);
+                    cx.notify();
+                })),
+            )
             .child(
                 button(
                     "no_kerr",
