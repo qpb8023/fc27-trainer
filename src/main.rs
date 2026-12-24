@@ -39,6 +39,34 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PositionFilterMode {
+    All,
+    Main,
+    Alternate,
+}
+
+const POS_FILTER_GROUPS: &[(&str, &str, &[(&str, i32)])] = &[
+    ("grp_def", "DEFENDERS 后防", &[("GK", 0), ("LB", 7), ("CB", 5), ("RB", 3)]),
+    (
+        "grp_mid",
+        "MIDFIELDERS 中场",
+        &[("CAM", 18), ("CM", 14), ("CDM", 10), ("RM", 12), ("LM", 16)],
+    ),
+    ("grp_att", "ATTACKERS 锋线", &[("ST", 25), ("RW", 23), ("LW", 27)]),
+];
+
+/// 将旧版位置 ID (LWB=8, RWB=2, CF=21) 归并到现代 12 位置 (LB=7, RB=3, ST=25)
+#[inline]
+fn normalize_filter_pos(pos_id: i32) -> i32 {
+    match pos_id {
+        8 => 7,
+        2 => 3,
+        21 => 25,
+        other => other,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveInput {
     None,
     PlayerId,
@@ -65,6 +93,8 @@ struct TrainerApp {
     search_query: String,
     only_career_team: bool,
     only_free_agents: bool,
+    pos_filter_mode: PositionFilterMode,
+    filter_positions: BTreeSet<i32>,
     search_results: Vec<usize>,
     transfer_selected: BTreeSet<u32>,
     team_search_query: String,
@@ -174,6 +204,8 @@ impl TrainerApp {
             search_query: String::new(),
             only_career_team: false,
             only_free_agents: false,
+            pos_filter_mode: PositionFilterMode::All,
+            filter_positions: BTreeSet::new(),
             search_results: Vec::new(),
             transfer_selected: BTreeSet::new(),
             team_search_query: String::new(),
@@ -723,6 +755,26 @@ impl TrainerApp {
             if self.only_free_agents && pl.team_id != FREE_AGENTS_TEAM_ID && pl.team_id != 0 {
                 continue;
             }
+            if !self.filter_positions.is_empty() {
+                let pos_match = match self.pos_filter_mode {
+                    PositionFilterMode::All => pl
+                        .positions
+                        .iter()
+                        .any(|&p| self.filter_positions.contains(&normalize_filter_pos(p))),
+                    PositionFilterMode::Main => pl
+                        .positions
+                        .first()
+                        .is_some_and(|&p| self.filter_positions.contains(&normalize_filter_pos(p))),
+                    PositionFilterMode::Alternate => pl
+                        .positions
+                        .iter()
+                        .skip(1)
+                        .any(|&p| self.filter_positions.contains(&normalize_filter_pos(p))),
+                };
+                if !pos_match {
+                    continue;
+                }
+            }
             if terms.is_empty() || terms.iter().all(|t| pl.search_key.contains(t)) {
                 out.push(i);
                 if out.len() >= 80 {
@@ -865,6 +917,71 @@ fn input_box(id: impl Into<ElementId>, label: &str, value: &str, focused: bool) 
         .text_color(rgb(TEXT))
         .cursor_pointer()
         .child(format!("{label}: {value}{}", if focused { "▏" } else { "" }))
+}
+
+fn pos_radio(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BTN)))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(if active { ACCENT } else { BG })),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(if active { TEXT } else { DIM }))
+                .child(label.into()),
+        )
+}
+
+fn pos_checkbox(id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(BTN)))
+        .child(
+            div()
+                .w(px(15.))
+                .h(px(15.))
+                .rounded_sm()
+                .border_2()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(if checked { ACCENT } else { BG }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0x0b0d10))
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgb(if checked { ACCENT } else { TEXT }))
+                .child(label.into()),
+        )
 }
 
 fn panel(title: &str) -> Div {
@@ -1527,9 +1644,135 @@ impl TrainerApp {
                 this.search_query.clear();
                 this.only_career_team = false;
                 this.only_free_agents = false;
+                this.filter_positions.clear();
+                this.pos_filter_mode = PositionFilterMode::All;
                 this.run_catalog_search();
                 cx.notify();
             })));
+
+        // 按位置筛选面板 (All / Main / Alternate + 后防 / 中场 / 锋线)
+        let mut pos_mode_row = row()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("POSITIONS 位置筛选："),
+            )
+            .child(
+                pos_radio("pf_all", "All (全部)", self.pos_filter_mode == PositionFilterMode::All).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pos_filter_mode = PositionFilterMode::All;
+                        this.run_catalog_search();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                pos_radio("pf_main", "Main (主位置)", self.pos_filter_mode == PositionFilterMode::Main).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.pos_filter_mode = PositionFilterMode::Main;
+                        this.run_catalog_search();
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                pos_radio(
+                    "pf_alt",
+                    "Alternate (副位置)",
+                    self.pos_filter_mode == PositionFilterMode::Alternate,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.pos_filter_mode = PositionFilterMode::Alternate;
+                    this.run_catalog_search();
+                    cx.notify();
+                })),
+            );
+        if !self.filter_positions.is_empty() {
+            pos_mode_row = pos_mode_row
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ACCENT))
+                        .child(format!("已选 {} 个位置", self.filter_positions.len())),
+                )
+                .child(button("pf_clr", "清空位置", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.filter_positions.clear();
+                        this.run_catalog_search();
+                        cx.notify();
+                    },
+                )));
+        } else {
+            pos_mode_row = pos_mode_row.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("(点击分组标题可一键全选/取消该组)"),
+            );
+        }
+
+        let mut pos_groups_row = div().flex().flex_row().flex_wrap().gap_6();
+        for &(grp_id, grp_label, items) in POS_FILTER_GROUPS {
+            let all_checked = items.iter().all(|&(_, pid)| self.filter_positions.contains(&pid));
+            let mut items_row = div().flex().flex_row().flex_wrap().gap_2();
+            for &(pname, pid) in items {
+                let checked = self.filter_positions.contains(&pid);
+                items_row = items_row.child(
+                    pos_checkbox(ElementId::NamedInteger("pfpos".into(), pid as u64), pname, checked).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if !this.filter_positions.remove(&pid) {
+                                this.filter_positions.insert(pid);
+                            }
+                            this.run_catalog_search();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            let grp_box = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .id(grp_id)
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(if all_checked { ACCENT } else { DIM }))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(TEXT)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if items.iter().all(|&(_, pid)| this.filter_positions.contains(&pid)) {
+                                for &(_, pid) in items {
+                                    this.filter_positions.remove(&pid);
+                                }
+                            } else {
+                                for &(_, pid) in items {
+                                    this.filter_positions.insert(pid);
+                                }
+                            }
+                            this.run_catalog_search();
+                            cx.notify();
+                        }))
+                        .child(grp_label),
+                )
+                .child(items_row);
+            pos_groups_row = pos_groups_row.child(grp_box);
+        }
+
+        let pos_filter_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x2f374a))
+            .child(pos_mode_row)
+            .child(pos_groups_row);
 
         // 批量转会控制栏
         let selected_cnt = self.transfer_selected.len();
@@ -1815,6 +2058,7 @@ impl TrainerApp {
         panel("🔍 内置全内存 TDB 球员数据库浏览器 & 批量转会 (零依赖直读/直改 FC27 内存)")
             .child(div().text_sm().text_color(rgb(DIM)).child(stats))
             .child(top_row)
+            .child(pos_filter_card)
             .child(xfer_card)
             .child(list)
     }
