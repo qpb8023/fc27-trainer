@@ -787,6 +787,26 @@ impl TrainerApp {
         }
     }
 
+    /// 根据当前识别模式与人类操控队列，解析 `(our_side, opp_side, our_tag, opp_tag)` (0=主队, 1=客队)
+    fn our_and_opp_sides(&self) -> (u32, u32, &'static str, &'static str) {
+        let our = match self.trainer.team_mode().as_str() {
+            "home" => 0,
+            "away" => 1,
+            _ => {
+                if self.human_teams.as_slice() == [1] {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        if our == 1 {
+            (1, 0, "我方(客)", "对手(主)")
+        } else {
+            (0, 1, "我方(主)", "对手(客)")
+        }
+    }
+
     fn refresh_match_status(&mut self) {
         if !self.trainer.is_attached() {
             self.match_status = "未连接".into();
@@ -1040,32 +1060,49 @@ impl TrainerApp {
             .child(fmul_row);
 
         // 3. 比分 & 裁判 & 局内球员强化面板
+        let (our_side, opp_side, our_lbl, opp_lbl) = self.our_and_opp_sides();
         let score_row = row()
             .child(div().text_sm().text_color(rgb(DIM)).child("实时比分修改："))
-            .child(button("h_plus", "主队 +1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let r = this.trainer.adjust_score(0, 1);
-                this.report(r);
-                this.refresh_match_status();
-                cx.notify();
-            })))
-            .child(button("h_minus", "主队 -1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let r = this.trainer.adjust_score(0, -1);
-                this.report(r);
-                this.refresh_match_status();
-                cx.notify();
-            })))
-            .child(button("a_plus", "客队 +1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let r = this.trainer.adjust_score(1, 1);
-                this.report(r);
-                this.refresh_match_status();
-                cx.notify();
-            })))
-            .child(button("a_minus", "客队 -1 球", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                let r = this.trainer.adjust_score(1, -1);
-                this.report(r);
-                this.refresh_match_status();
-                cx.notify();
-            })));
+            .child(
+                button("our_plus", format!("{our_lbl} +1 球"), false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.adjust_score(our_side, 1);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("our_minus", format!("{our_lbl} -1 球"), false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.adjust_score(our_side, -1);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("opp_plus", format!("{opp_lbl} +1 球"), false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.adjust_score(opp_side, 1);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                button("opp_minus", format!("{opp_lbl} -1 球"), false).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.adjust_score(opp_side, -1);
+                        this.report(r);
+                        this.refresh_match_status();
+                        cx.notify();
+                    },
+                )),
+            );
 
         let mut delta_row = row().child(div().text_sm().text_color(rgb(DIM)).child("全员局内属性增量："));
         for (i, d) in [-20.0f32, 0.0, 15.0, 30.0].into_iter().enumerate() {
@@ -1145,15 +1182,32 @@ impl TrainerApp {
                         })),
                     )
                     .child(
-                        button("inject_ps", "✨ 局内注入已选 PlayStyles+ 给全队", false).on_click(cx.listener(
+                        button("inject_ps_all", "🌟 局内全队一键全金标 PlayStyle+", false).on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| {
-                                let n: Vec<u32> = this.sel_styles.iter().copied().collect();
-                                let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
-                                let r = this.trainer.apply_playstyles_in_match(&n, &p);
+                                let all_plus: Vec<u32> = this.styles.iter().map(|s| s.bit).collect();
+                                let r = this.trainer.apply_playstyles_in_match(&[], &all_plus);
                                 this.report(r);
                                 cx.notify();
                             },
                         )),
+                    )
+                    .child(
+                        button(
+                            "inject_ps",
+                            format!(
+                                "✨ 局内注入已选风格给全队 (已选 {}普/{}金)",
+                                self.sel_styles.len(),
+                                self.sel_styles_plus.len()
+                            ),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let n: Vec<u32> = this.sel_styles.iter().copied().collect();
+                            let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
+                            let r = this.trainer.apply_playstyles_in_match(&n, &p);
+                            this.report(r);
+                            cx.notify();
+                        })),
                     )
                     .child(
                         button(
@@ -1242,21 +1296,28 @@ impl TrainerApp {
                 cx.notify();
             })));
 
-        let opp_banned = match self.human_teams.as_slice() {
-            [0] => dis_a,
-            [1] => dis_h,
-            _ => false,
-        };
+        let our_banned = if our_side == 0 { dis_h } else { dis_a };
+        let opp_banned = if opp_side == 0 { dis_h } else { dis_a };
+        let our_gg = if our_side == 0 { gg_h } else { gg_a };
+        let opp_gg = if opp_side == 0 { gg_h } else { gg_a };
+        let our_gv = if our_side == 0 { gv_h } else { gv_a };
+        let opp_gv = if opp_side == 0 { gv_h } else { gv_a };
+
         let goal_rules_row = row()
-            .child(div().text_sm().text_color(rgb(DIM)).child("禁止进球(判无效/门球)："))
+            .child(div().text_sm().text_color(rgb(DIM)).child("进球与金球规则："))
             .child(
                 button(
                     "dg_opp",
-                    if opp_banned { "🛡️ 禁对手进球(封我门)：开" } else { "🛡️ 禁对手进球(封我门)" },
+                    if opp_banned {
+                        format!("🛡️ 禁{opp_lbl}进球(封我门)：开")
+                    } else {
+                        format!("🛡️ 禁{opp_lbl}进球(封我门)")
+                    },
                     opp_banned,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = this.trainer.set_ban_opp_goals(!opp_banned);
+                    let (nh, na) = if opp_side == 0 { (!dis_h, dis_a) } else { (dis_h, !dis_a) };
+                    let r = this.trainer.set_disabled_goals(nh, na);
                     this.report(r);
                     this.refresh_match_status();
                     cx.notify();
@@ -1264,63 +1325,90 @@ impl TrainerApp {
             )
             .child(
                 danger_button(
-                    "dg_h",
-                    if dis_h { "🧱 禁主队进球(封客门)：开" } else { "🧱 禁主队进球(封客门)" },
-                    dis_h,
+                    "dg_our",
+                    if our_banned {
+                        format!("🧱 禁{our_lbl}进球(封对手门)：开")
+                    } else {
+                        format!("🧱 禁{our_lbl}进球(封对手门)")
+                    },
+                    our_banned,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = this.trainer.set_disabled_goals(!dis_h, dis_a);
+                    let (nh, na) = if our_side == 0 { (!dis_h, dis_a) } else { (dis_h, !dis_a) };
+                    let r = this.trainer.set_disabled_goals(nh, na);
                     this.report(r);
                     this.refresh_match_status();
                     cx.notify();
                 })),
             )
             .child(
-                danger_button(
-                    "dg_a",
-                    if dis_a { "🧱 禁客队进球(封主门)：开" } else { "🧱 禁客队进球(封主门)" },
-                    dis_a,
+                button(
+                    "gg_our",
+                    if our_gg {
+                        format!("🥇 {our_lbl}金球制胜：开")
+                    } else {
+                        format!("🥇 {our_lbl}金球制胜")
+                    },
+                    our_gg,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = this.trainer.set_disabled_goals(dis_h, !dis_a);
+                    let (nh, na) = if our_side == 0 { (!gg_h, gg_a) } else { (gg_h, !gg_a) };
+                    let r = this.trainer.set_golden_goal(nh, na);
                     this.report(r);
-                    this.refresh_match_status();
                     cx.notify();
                 })),
             )
-            .child(button("gg_h", if gg_h { "🥇 主队金球制胜：开" } else { "🥇 主队金球制胜" }, gg_h).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = this.trainer.set_golden_goal(!gg_h, gg_a);
+            .child(
+                button(
+                    "gg_opp",
+                    if opp_gg {
+                        format!("🥇 {opp_lbl}金球制胜：开")
+                    } else {
+                        format!("🥇 {opp_lbl}金球制胜")
+                    },
+                    opp_gg,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let (nh, na) = if opp_side == 0 { (!gg_h, gg_a) } else { (gg_h, !gg_a) };
+                    let r = this.trainer.set_golden_goal(nh, na);
                     this.report(r);
                     cx.notify();
-                }),
-            ))
-            .child(button("gg_a", if gg_a { "🥇 客队金球制胜：开" } else { "🥇 客队金球制胜" }, gg_a).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let r = this.trainer.set_golden_goal(gg_h, !gg_a);
-                    this.report(r);
-                    cx.notify();
-                }),
-            ));
+                })),
+            );
 
-        let mut gval_row = row().child(div().text_sm().text_color(rgb(DIM)).child("进球倍数 (一球顶N球)：主队"));
+        let mut gval_row = row().child(
+            div()
+                .text_sm()
+                .text_color(rgb(DIM))
+                .child(format!("进球倍数 (一球顶N球)：{our_lbl}")),
+        );
         for (i, v) in [1i32, 2, 3, 5, 10].into_iter().enumerate() {
             gval_row = gval_row.child(
-                button(ElementId::NamedInteger("gvh".into(), i as u64), format!("{v}x"), gv_h == v).on_click(
+                button(ElementId::NamedInteger("gv_our".into(), i as u64), format!("{v}x"), our_gv == v).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let r = this.trainer.set_goal_value(v, this.trainer.away_goal_val);
+                        let (nh, na) = if our_side == 0 {
+                            (v, this.trainer.away_goal_val)
+                        } else {
+                            (this.trainer.home_goal_val, v)
+                        };
+                        let r = this.trainer.set_goal_value(nh, na);
                         this.report(r);
                         cx.notify();
                     }),
                 ),
             );
         }
-        gval_row = gval_row.child(div().text_sm().text_color(rgb(DIM)).child(" | 客队"));
+        gval_row = gval_row.child(div().text_sm().text_color(rgb(DIM)).child(format!(" | {opp_lbl}")));
         for (i, v) in [1i32, 2, 3, 5, 10].into_iter().enumerate() {
             gval_row = gval_row.child(
-                button(ElementId::NamedInteger("gva".into(), i as u64), format!("{v}x"), gv_a == v).on_click(
+                button(ElementId::NamedInteger("gv_opp".into(), i as u64), format!("{v}x"), opp_gv == v).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let r = this.trainer.set_goal_value(this.trainer.home_goal_val, v);
+                        let (nh, na) = if opp_side == 0 {
+                            (v, this.trainer.away_goal_val)
+                        } else {
+                            (this.trainer.home_goal_val, v)
+                        };
+                        let r = this.trainer.set_goal_value(nh, na);
                         this.report(r);
                         cx.notify();
                     }),

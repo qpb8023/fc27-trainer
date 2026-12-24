@@ -1874,27 +1874,6 @@ impl Trainer {
         ))
     }
 
-    /// 一键封锁我方球门（自动识别我方主/客队，禁止对手进球）
-    pub fn set_ban_opp_goals(&mut self, on: bool) -> Result<String> {
-        let p = self.proc()?;
-        let mg = get_match_gameplay(&p, self.gameplay_ptr_addr)?;
-        let player_mgr = get_player_manager(&p, mg)?;
-        let mode = self.team_mode.lock().clone();
-        let our_teams = detect_target_teams(&p, mg, player_mgr, &self.cfg.stamina, &mode);
-        match our_teams.as_slice() {
-            [0] => {
-                let msg = self.set_disabled_goals(self.disable_home_goal, on)?;
-                Ok(format!("我方=主队 → {msg}"))
-            }
-            [1] => {
-                let msg = self.set_disabled_goals(on, self.disable_away_goal)?;
-                Ok(format!("我方=客队 → {msg}"))
-            }
-            [0, 1] => bail!("当前为双方人类对战，请手动点击「禁主队进球」或「禁客队进球」"),
-            _ => bail!("未能识别我方队伍（请先开球或手动切换主/客队按钮）"),
-        }
-    }
-
     /// 同步 MatchRules 中的进球封锁 / 金球 / 进球倍数状态到 UI
     pub fn sync_match_rules(&mut self) {
         let Some(p) = self.proc.as_ref() else { return };
