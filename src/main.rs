@@ -59,6 +59,14 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PlayerSubTab {
+    StatsForm,
+    Positions,
+    PlayStyles,
+    Snapshots,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PositionFilterMode {
     All,
     Main,
@@ -108,6 +116,8 @@ struct TrainerApp {
     hotkeys_enabled: bool,
     // 比赛页输入
     jump_min_str: String,
+    // 自动连接状态
+    last_auto_attach_err: Option<String>,
     // 自动热更新状态
     update_state: Arc<Mutex<UpdateUiState>>,
     update_msg_queue: Arc<Mutex<Vec<String>>>,
@@ -129,13 +139,13 @@ struct TrainerApp {
     saved_edits: SavedEditsFile,
     pending_auto_reapply: bool,
     // 球员编辑页状态 (纯内存直改)
+    player_sub_tab: PlayerSubTab,
     player_id_str: String,
     sel_styles: BTreeSet<u32>,
     sel_styles_plus: BTreeSet<u32>,
     positions: Vec<i32>,
     append_positions: bool,
     form_val: i32, // 0..5 (teamplayerlinks.form)
-    apply_form: bool,
     heal_clear_cards: bool,
     perm_5star: bool,
     perm_pot99: bool,
@@ -191,6 +201,7 @@ impl TrainerApp {
                     apply_dark_titlebar_for_current_process();
                 }
                 let need_refresh = tick % 8 == 0;
+                let need_auto_attach = tick == 2 || tick % 15 == 0;
                 let need_reapply_check = tick % 24 == 0;
                 let ok = this.update(cx, |app, cx| {
                     let mut changed = false;
@@ -219,6 +230,23 @@ impl TrainerApp {
                             changed = true;
                         }
                     }
+                    // 自动检测游戏进程退出 / 自动连接 FC27.exe（无需手动点连接）
+                    if need_auto_attach {
+                        if app.trainer.has_stale_proc() {
+                            app.trainer.detach();
+                            app.catalog = None;
+                            app.search_results.clear();
+                            app.human_teams.clear();
+                            app.cpu_difficulty = -1;
+                            app.match_status = "游戏已退出，等待 FC27.exe 重新启动...".into();
+                            app.push_log("ℹ️ 检测到 FC27.exe 已退出，将在下次启动时自动重连");
+                            changed = true;
+                        } else if !app.trainer.is_attached() {
+                            if app.try_auto_attach() {
+                                changed = true;
+                            }
+                        }
+                    }
                     if need_refresh && app.trainer.is_attached() {
                         app.refresh_match_status();
                         changed = true;
@@ -245,11 +273,12 @@ impl TrainerApp {
             trainer: Trainer::new(cfg),
             styles,
             log: init_log,
-            match_status: "未连接".into(),
+            match_status: "等待 FC27.exe 启动 (自动连接中)...".into(),
             human_teams: Vec::new(),
             cpu_difficulty: -1,
             hotkeys_enabled: true,
             jump_min_str: "89".into(),
+            last_auto_attach_err: None,
             update_state,
             update_msg_queue,
             catalog: None,
@@ -264,16 +293,16 @@ impl TrainerApp {
             transfer_selected: BTreeSet::new(),
             team_search_query: String::new(),
             target_team_id: None,
-            selected_player_label: "可在「内存球员库」中搜索并点选球员".into(),
+            selected_player_label: "请先在「内存球员库」中点选球员，或直接输入球员 ID".into(),
             saved_edits,
             pending_auto_reapply,
+            player_sub_tab: PlayerSubTab::StatsForm,
             player_id_str: "0".into(),
             sel_styles: BTreeSet::new(),
             sel_styles_plus: BTreeSet::new(),
             positions: Vec::new(),
             append_positions: true,
             form_val: 5,
-            apply_form: false,
             heal_clear_cards: false,
             perm_5star: false,
             perm_pot99: false,
@@ -861,26 +890,6 @@ impl TrainerApp {
         self.push_log(format!("已载入内存球员 {name} (ID {pid}) 到编辑器"));
     }
 
-    fn build_direct_write(&self) -> DirectPlayerWrite {
-        DirectPlayerWrite {
-            overall: self.perm_ovr99.then_some(99),
-            potential: self.perm_pot99.then_some(99),
-            all_attrs_99: self.perm_all99,
-            skill_moves: self.perm_5star.then_some(4),
-            weak_foot: self.perm_5star.then_some(5),
-            form: self.apply_form.then_some(self.form_val),
-            heal_and_clear_cards: self.heal_clear_cards,
-            add_birthdate_days: self.perm_rejuv.then_some(5 * 365),
-            positions: (!self.positions.is_empty()).then(|| (self.positions.clone(), self.append_positions)),
-            upgrade_roles_plusplus: self.perm_roles_plusplus,
-            playstyles: (!self.sel_styles.is_empty() || self.replace_playstyles_mem)
-                .then(|| self.sel_styles.iter().copied().collect()),
-            playstyles_plus: (!self.sel_styles_plus.is_empty() || self.replace_playstyles_mem)
-                .then(|| self.sel_styles_plus.iter().copied().collect()),
-            replace_playstyles: self.replace_playstyles_mem,
-        }
-    }
-
     fn push_log(&mut self, s: impl Into<SharedString>) {
         self.log.push(s.into());
         if self.log.len() > 25 {
@@ -915,9 +924,39 @@ impl TrainerApp {
         }
     }
 
+    /// 自动静默连接 FC27.exe（游戏启动后自动连上，无需手动点按钮；未启动时不刷屏报错）
+    fn try_auto_attach(&mut self) -> bool {
+        match self.trainer.attach() {
+            Ok(msg) => {
+                self.last_auto_attach_err = None;
+                self.catalog = None;
+                self.push_log(format!("✅ 自动连接成功：{msg}"));
+                self.refresh_match_status();
+                if self.saved_edits.auto_reapply && !self.saved_edits.players.is_empty() {
+                    self.pending_auto_reapply = true;
+                    self.reapply_all_saved(true);
+                }
+                if matches!(self.tab, Tab::Browser | Tab::Career) {
+                    let _ = self.ensure_catalog_loaded();
+                }
+                true
+            }
+            Err(e) => {
+                let s = e.to_string();
+                // 未找到游戏进程属于正常等待状态，不弹错误日志；权限不足等真实错误只提示一次
+                if !s.contains("未找到进程") && self.last_auto_attach_err.as_deref() != Some(s.as_str()) {
+                    self.last_auto_attach_err = Some(s.clone());
+                    self.push_log(format!("⚠️ 自动连接受阻：{s}"));
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
     fn refresh_match_status(&mut self) {
         if !self.trainer.is_attached() {
-            self.match_status = "未连接".into();
+            self.match_status = "等待 FC27.exe 启动 (自动连接中)...".into();
             self.human_teams.clear();
             self.cpu_difficulty = -1;
         } else {
@@ -1046,6 +1085,90 @@ fn pos_checkbox(id: impl Into<ElementId>, label: impl Into<SharedString>, checke
         )
 }
 
+/// 可选配置项芯片（非立即执行按钮）：选中时为深青底 + 绿边 + ✓，避免与主提交按钮视觉混淆
+fn option_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    let text = if selected {
+        format!("✓ {}", label.into())
+    } else {
+        format!("☐ {}", label.into())
+    };
+    div()
+        .id(id.into())
+        .px_2p5()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(if selected { 0x16322b } else { BTN }))
+        .border_1()
+        .border_color(rgb(if selected { ACCENT } else { 0x363e52 }))
+        .text_color(rgb(if selected { ACCENT } else { TEXT }))
+        .text_sm()
+        .cursor_pointer()
+        .hover(move |s| {
+            if selected {
+                s.bg(rgb(0x1c4036))
+            } else {
+                s.bg(rgb(BTN_HOVER))
+            }
+        })
+        .child(text)
+}
+
+/// 实时生效开关按钮（点击即刻写入/还原，带 ● / ○ 状态点）
+fn switch_btn(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
+    let text = if on {
+        format!("● {label}：已开启")
+    } else {
+        format!("○ {label}")
+    };
+    div()
+        .id(id.into())
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(if on { 0x16382d } else { BTN }))
+        .border_1()
+        .border_color(rgb(if on { ACCENT } else { 0x363e52 }))
+        .text_color(rgb(if on { ACCENT } else { TEXT }))
+        .text_sm()
+        .cursor_pointer()
+        .hover(move |s| if on { s.bg(rgb(0x1d4739)) } else { s.bg(rgb(BTN_HOVER)) })
+        .child(text)
+}
+
+/// 唯一的实心亮绿主提交按钮（放在卡片底部动作栏，专门负责“立即生效”）
+fn commit_btn(id: impl Into<ElementId>, label: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
+    let (bg, fg) = if enabled { (ACCENT, 0x08110e) } else { (0x232936, DIM) };
+    div()
+        .id(id.into())
+        .px_4()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(bg))
+        .text_color(rgb(fg))
+        .text_sm()
+        .font_weight(gpui::FontWeight::BOLD)
+        .cursor_pointer()
+        .hover(move |s| if enabled { s.bg(rgb(0x12d89c)) } else { s })
+        .child(label.into())
+}
+
+/// 卡片底部独立提交区：左侧预览当前将要生效的内容，右侧放清空与主提交按钮
+fn action_footer(summary: impl Into<SharedString>, right: Div) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt_2()
+        .mt_1()
+        .border_t_1()
+        .border_color(rgb(0x272e3e))
+        .child(div().text_xs().text_color(rgb(DIM)).child(summary.into()))
+        .child(right)
+}
+
 fn origin_badge(origin: PlayerOrigin) -> Div {
     let (bg, fg) = match origin {
         PlayerOrigin::Icon => (GOLD, 0x0b0d10),
@@ -1062,38 +1185,6 @@ fn origin_badge(origin: PlayerOrigin) -> Div {
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(rgb(fg))
         .child(origin.short_label())
-}
-
-fn section_card(title: impl Into<SharedString>, right_actions: Div) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(BG))
-        .border_1()
-        .border_color(rgb(0x2f374a))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .pb_1()
-                .border_b_1()
-                .border_color(rgb(0x242a38))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(rgb(TEXT))
-                        .child(title.into()),
-                )
-                .child(right_actions),
-        )
 }
 
 fn panel(title: &str) -> Div {
@@ -2188,15 +2279,16 @@ impl TrainerApp {
                 } else {
                     "-".into()
                 };
-                let summary = format!(
-                    "[{:02}/{:02}] {}{}{}  ·  {}  |  {}  |  {}  |  {}★/{}★  |  状态:{}/5  |  PS:{}+{}  |  角色:{}+/{}++  |  ID:{}",
-                    pl.overall,
-                    pl.potential,
-                    pl.name,
-                    inj_tag,
-                    saved_tag,
-                    h_tag,
-                    pl.team_name,
+                let ovr_color = if pl.overall >= 88 {
+                    GOLD
+                } else if pl.overall >= 82 {
+                    ACCENT
+                } else {
+                    TEXT
+                };
+                let line1 = format!("{}{}{}  ·  {}  ·  {}", pl.name, inj_tag, saved_tag, h_tag, pl.team_name);
+                let line2 = format!(
+                    "位置 {}  ·  {}★/{}★  ·  状态 {}/5  ·  风格 {}+{}  ·  角色 {}+/{}++  ·  ID {}",
                     if pos_str.is_empty() { "-" } else { &pos_str },
                     pl.skill_moves + 1,
                     pl.weak_foot,
@@ -2213,22 +2305,27 @@ impl TrainerApp {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_2()
-                    .py_1()
+                    .px_2p5()
+                    .py_1p5()
                     .rounded_md()
                     .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(if is_sel { ACCENT } else { 0x2b3242 }))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap_2()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 button(
                                     ElementId::NamedInteger("chkpl".into(), pid as u64),
                                     if is_sel { "☑" } else { "☐" },
                                     is_sel,
                                 )
+                                .flex_shrink_0()
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     if !this.transfer_selected.remove(&pid) {
                                         this.transfer_selected.insert(pid);
@@ -2236,11 +2333,43 @@ impl TrainerApp {
                                     cx.notify();
                                 })),
                             )
-                            .child(origin_badge(pl.origin))
-                            .child(div().text_sm().text_color(rgb(TEXT)).child(summary)),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(BG))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(ovr_color))
+                                    .child(format!("{:02}/{:02}", pl.overall, pl.potential)),
+                            )
+                            .child(origin_badge(pl.origin).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child(line1),
+                                    )
+                                    .child(div().text_xs().text_color(rgb(DIM)).child(line2)),
+                            ),
                     )
                     .child(
-                        row()
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
                             .child(
                                 button(ElementId::NamedInteger("edpl".into(), pid as u64), "编辑", true).on_click(
                                     cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2250,7 +2379,7 @@ impl TrainerApp {
                                 ),
                             )
                             .child(
-                                button(ElementId::NamedInteger("rpppl".into(), pid as u64), "⬆角色全++", false)
+                                button(ElementId::NamedInteger("rpppl".into(), pid as u64), "角色++", false)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let patch = DirectPlayerWrite {
                                             upgrade_roles_plusplus: true,
@@ -2261,7 +2390,7 @@ impl TrainerApp {
                                     })),
                             )
                             .child(
-                                button(ElementId::NamedInteger("maxpl".into(), pid as u64), "⚡一键99+双5★", false)
+                                button(ElementId::NamedInteger("maxpl".into(), pid as u64), "一键99", false)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         let patch = DirectPlayerWrite {
                                             overall: Some(99),
@@ -2299,9 +2428,10 @@ impl TrainerApp {
                 .catalog
                 .as_ref()
                 .is_some_and(|c| c.has_player_backup(cur_pid));
+        let saved_cnt = self.saved_edits.players.len();
 
-        // 顶部目标球员识别栏 + 全局快捷操作
-        let target_bar = div()
+        // 顶部常驻：当前球员信息卡 + 子模块导航（上方纯选球员与切页，绝不混杂执行按钮）
+        let player_header = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -2311,471 +2441,740 @@ impl TrainerApp {
             .border_1()
             .border_color(rgb(0x2f374a))
             .child(
-                row()
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .child(
-                        input_box("inp_pid", "球员ID", &self.player_id_str, self.active_input == ActiveInput::PlayerId)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.active_input = ActiveInput::PlayerId;
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(DIM))
+                                    .child("当前编辑目标（可在「内存球员库」点「编辑」快速载入）"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(ACCENT))
+                                    .child(self.selected_player_label.clone()),
+                            ),
                     )
-                    .child(button("paste_pid", "📋 粘贴 ID", false).on_click(cx.listener(
+                    .child(
+                        row()
+                            .child(
+                                input_box(
+                                    "inp_pid",
+                                    "ID",
+                                    &self.player_id_str,
+                                    self.active_input == ActiveInput::PlayerId,
+                                )
+                                .min_w(px(120.))
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.active_input = ActiveInput::PlayerId;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(button("paste_pid", "📋 粘贴", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    let text = cx.read_from_clipboard().and_then(|c| c.text());
+                                    match text.and_then(|t| t.trim().parse::<u32>().ok()) {
+                                        Some(id) => this.player_id_str = id.to_string(),
+                                        None => this.push_log("❌ 剪贴板中不是有效的球员ID"),
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                danger_button("restore_tdb_pl", "↩ 还原原厂", has_tdb_bk).on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        let pid = this.player_id();
+                                        this.restore_single_player(pid);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(0x242a38))
+                    .child(
+                        button(
+                            "psub_stats",
+                            "⚡ 属性与状态",
+                            self.player_sub_tab == PlayerSubTab::StatsForm,
+                        )
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.player_sub_tab = PlayerSubTab::StatsForm;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "psub_pos",
+                            format!("📍 可用位置 ({})", self.positions.len()),
+                            self.player_sub_tab == PlayerSubTab::Positions,
+                        )
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.player_sub_tab = PlayerSubTab::Positions;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "psub_ps",
+                            format!(
+                                "✨ 比赛风格 ({}+{})",
+                                self.sel_styles.len(),
+                                self.sel_styles_plus.len()
+                            ),
+                            self.player_sub_tab == PlayerSubTab::PlayStyles,
+                        )
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.player_sub_tab = PlayerSubTab::PlayStyles;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "psub_snap",
+                            format!("💾 已存快照 ({saved_cnt})"),
+                            self.player_sub_tab == PlayerSubTab::Snapshots,
+                        )
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.player_sub_tab = PlayerSubTab::Snapshots;
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        // 根据子标签页渲染干净、聚焦的单一编辑视图（上方为配置勾选区，底部独立横条放唯一绿色主提交按钮）
+        let sub_body = match self.player_sub_tab {
+            PlayerSubTab::StatsForm => {
+                // 快捷预设条（明确标注：点了直接生效）
+                let preset_bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(rgb(0x1a1d26))
+                    .border_1()
+                    .border_color(rgb(0x3a3222))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(GOLD))
+                            .child("⚡ 常用一键预设（点击即刻写入，无需下方再确认）："),
+                    )
+                    .child(
+                        row()
+                            .child(button("oneclick_full99", "👑 全满(99+双5★+角色++)", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        let patch = DirectPlayerWrite {
+                                            overall: Some(99),
+                                            potential: Some(99),
+                                            all_attrs_99: true,
+                                            skill_moves: Some(4),
+                                            weak_foot: Some(5),
+                                            upgrade_roles_plusplus: true,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("oneclick_rpp", "⬆ 仅角色全升 ++", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        let patch = DirectPlayerWrite {
+                                            upgrade_roles_plusplus: true,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("quick_heal_5", "🔥 状态火热 + 治愈清牌", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        this.form_val = 5;
+                                        let patch = DirectPlayerWrite {
+                                            form: Some(5),
+                                            heal_and_clear_cards: true,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    );
+
+                // 卡片 1：自定义属性 / 角色 / 年龄
+                let mut attr_preview = Vec::new();
+                if self.perm_ovr99 { attr_preview.push("总评99"); }
+                if self.perm_pot99 { attr_preview.push("潜力99"); }
+                if self.perm_all99 { attr_preview.push("34项能力99"); }
+                if self.perm_5star { attr_preview.push("双5★"); }
+                if self.perm_roles_plusplus { attr_preview.push("角色全++"); }
+                if self.perm_rejuv { attr_preview.push("年轻5岁"); }
+                let has_attr_sel = !attr_preview.is_empty();
+                let attr_summary = if has_attr_sel {
+                    format!("待写入：{}", attr_preview.join(" · "))
+                } else {
+                    "请先在上方勾选要修改的属性项".into()
+                };
+
+                let attr_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("1. 永久属性 / 角色熟练度 / 年龄"),
+                    )
+                    .child(
+                        row()
+                            .child(option_chip("povr", "总评 99", self.perm_ovr99).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_ovr99 = !this.perm_ovr99; cx.notify(); },
+                            )))
+                            .child(option_chip("ppot", "潜力 99", self.perm_pot99).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_pot99 = !this.perm_pot99; cx.notify(); },
+                            )))
+                            .child(option_chip("pall99", "全部 34 项能力 99", self.perm_all99).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_all99 = !this.perm_all99; cx.notify(); },
+                            )))
+                            .child(option_chip("p5s", "永久 5★花式 + 5★逆足", self.perm_5star).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_5star = !this.perm_5star; cx.notify(); },
+                            )))
+                            .child(option_chip("prolepp", "角色 + 全升 ++ (role1..9)", self.perm_roles_plusplus).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_roles_plusplus = !this.perm_roles_plusplus; cx.notify(); },
+                            )))
+                            .child(option_chip("prej", "返老还童 (-5岁)", self.perm_rejuv).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| { this.perm_rejuv = !this.perm_rejuv; cx.notify(); },
+                            ))),
+                    )
+                    .child(action_footer(
+                        attr_summary,
+                        row()
+                            .child(button("clr_attr_grp", "清空", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.perm_ovr99 = false;
+                                    this.perm_pot99 = false;
+                                    this.perm_all99 = false;
+                                    this.perm_5star = false;
+                                    this.perm_roles_plusplus = false;
+                                    this.perm_rejuv = false;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(commit_btn("apply_attr_grp", "✓ 立即生效：写入属性", has_attr_sel).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        let patch = DirectPlayerWrite {
+                                            overall: this.perm_ovr99.then_some(99),
+                                            potential: this.perm_pot99.then_some(99),
+                                            all_attrs_99: this.perm_all99,
+                                            skill_moves: this.perm_5star.then_some(4),
+                                            weak_foot: this.perm_5star.then_some(5),
+                                            add_birthdate_days: this.perm_rejuv.then_some(5 * 365),
+                                            upgrade_roles_plusplus: this.perm_roles_plusplus,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    ));
+
+                // 卡片 2：比赛状态 Form 与健康
+                let form_names = ["0 极差", "1 差", "2 偏低", "3 正常", "4 良好", "5 火热"];
+                let mut form_row = row();
+                for (v, lbl) in form_names.iter().enumerate() {
+                    let v_i32 = v as i32;
+                    form_row = form_row.child(
+                        pos_radio(
+                            ElementId::NamedInteger("fmv".into(), v as u64),
+                            *lbl,
+                            self.form_val == v_i32,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.form_val = v_i32;
+                            cx.notify();
+                        })),
+                    );
+                }
+                form_row = form_row.child(
+                    option_chip("heal_pl", "同时治愈伤病 + 清红黄牌", self.heal_clear_cards).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
-                            let text = cx.read_from_clipboard().and_then(|c| c.text());
-                            match text.and_then(|t| t.trim().parse::<u32>().ok()) {
-                                Some(id) => this.player_id_str = id.to_string(),
-                                None => this.push_log("❌ 剪贴板中不是有效的球员ID"),
-                            }
+                            this.heal_clear_cards = !this.heal_clear_cards;
                             cx.notify();
                         },
-                    )))
+                    )),
+                );
+                let form_lbl = form_names.get(self.form_val.clamp(0, 5) as usize).copied().unwrap_or("5 火热");
+                let form_summary = if self.heal_clear_cards {
+                    format!("待写入：状态 {form_lbl} · 治愈伤病并清空红黄牌")
+                } else {
+                    format!("待写入：状态 {form_lbl}")
+                };
+
+                let form_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
                     .child(
-                        button("write_tdb_mem", "🚀 一键应用全部已选修改", true).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("2. 比赛状态 Form & 伤病红黄牌"),
+                    )
+                    .child(form_row)
+                    .child(action_footer(
+                        form_summary,
+                        row().child(commit_btn("apply_form_grp", "✓ 立即生效：写入状态与健康", true).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let pid = this.player_id();
                                 if pid == 0 {
-                                    this.push_log("❌ 请先输入或在「内存球员库」中选择球员");
+                                    this.push_log("❌ 请先选择球员");
                                 } else {
-                                    let patch = this.build_direct_write();
+                                    let patch = DirectPlayerWrite {
+                                        form: Some(this.form_val),
+                                        heal_and_clear_cards: this.heal_clear_cards,
+                                        ..Default::default()
+                                    };
                                     this.write_and_persist_player(pid, &patch);
                                 }
                                 cx.notify();
-                            },
+                            }),
                         )),
+                    ));
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(preset_bar)
+                    .child(attr_card)
+                    .child(form_card)
+            }
+
+            PlayerSubTab::Positions => {
+                let max_pos = self.trainer.cfg.database.position_fields.len().max(4);
+                let mode_row = row()
+                    .child(div().text_xs().text_color(rgb(DIM)).child("写入方式："))
+                    .child(
+                        pos_radio("pos_app", "追加到空槽位（保留原位置）", self.append_positions).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.append_positions = true;
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        danger_button("restore_tdb_pl", "↩ 恢复该球员原厂数据", has_tdb_bk).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                let pid = this.player_id();
-                                this.restore_single_player(pid);
+                        pos_radio("pos_ovr", "覆盖全部位置（第 1 个为主位置）", !self.append_positions).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.append_positions = false;
+                                cx.notify();
+                            }),
+                        ),
+                    );
+
+                let mut pos_grid = row();
+                for &(name, id) in POSITIONS {
+                    let idx = self.positions.iter().position(|p| *p == id);
+                    let label = match idx {
+                        Some(0) if !self.append_positions => format!("{name} (主)"),
+                        Some(i) => format!("{name} ({})", i + 1),
+                        None => name.to_string(),
+                    };
+                    pos_grid = pos_grid.child(
+                        option_chip(ElementId::NamedInteger("pos".into(), id as u64), label, idx.is_some())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if let Some(i) = this.positions.iter().position(|p| *p == id) {
+                                    this.positions.remove(i);
+                                } else if this.positions.len() < max_pos {
+                                    this.positions.push(id);
+                                } else {
+                                    this.push_log(format!("最多选择 {max_pos} 个位置"));
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                let pos_summary = if self.positions.is_empty() {
+                    format!("请勾选 1 ~ {max_pos} 个可用位置")
+                } else {
+                    let seq: Vec<String> = self
+                        .positions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &id)| {
+                            if i == 0 && !self.append_positions {
+                                format!("{}(主)", position_name(id))
+                            } else {
+                                position_name(id).to_string()
+                            }
+                        })
+                        .collect();
+                    format!(
+                        "{}：{}",
+                        if self.append_positions { "将追加" } else { "将覆盖为" },
+                        seq.join(" → ")
+                    )
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(format!("球员可用位置编辑（最多 {max_pos} 个槽位，主位置决定踢该位置是否掉评分）")),
+                    )
+                    .child(mode_row)
+                    .child(pos_grid)
+                    .child(action_footer(
+                        pos_summary,
+                        row()
+                            .child(button("pos_clr_grp", "清空已选", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.positions.clear();
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                commit_btn("apply_pos_grp", "✓ 立即生效：写入位置", !self.positions.is_empty())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let pid = this.player_id();
+                                        if pid == 0 {
+                                            this.push_log("❌ 请先选择球员");
+                                        } else if this.positions.is_empty() {
+                                            this.push_log("❌ 请至少选择 1 个位置");
+                                        } else {
+                                            let patch = DirectPlayerWrite {
+                                                positions: Some((this.positions.clone(), this.append_positions)),
+                                                ..Default::default()
+                                            };
+                                            this.write_and_persist_player(pid, &patch);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ))
+            }
+
+            PlayerSubTab::PlayStyles => {
+                let mut cat_row = row().child(div().text_xs().text_color(rgb(DIM)).child("风格分类："));
+                for cat in ["全部", "射门", "传球", "防守", "控球", "身体", "门将", "生涯"] {
+                    let active = self.active_category.as_ref() == cat;
+                    cat_row = cat_row.child(
+                        button(SharedString::from(format!("cat_{cat}")), cat, active).on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.active_category = cat.into();
                                 cx.notify();
                             },
                         )),
-                    )
-                    .child(button("clr_pl", "清空全部勾选", false).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.sel_styles.clear();
-                            this.sel_styles_plus.clear();
-                            this.positions.clear();
-                            this.apply_form = false;
-                            this.heal_clear_cards = false;
-                            this.perm_5star = false;
-                            this.perm_pot99 = false;
-                            this.perm_ovr99 = false;
-                            this.perm_all99 = false;
-                            this.perm_rejuv = false;
-                            this.perm_roles_plusplus = false;
-                            cx.notify();
-                        },
-                    ))),
-            )
-            .child(div().text_sm().text_color(rgb(ACCENT)).child(self.selected_player_label.clone()));
-
-        // 分组卡 1：⚡ 属性 / 角色 / 年龄强化（专属生效按钮，互不干扰其他模块）
-        let has_attr_sel = self.perm_5star
-            || self.perm_pot99
-            || self.perm_ovr99
-            || self.perm_all99
-            || self.perm_rejuv
-            || self.perm_roles_plusplus;
-        let attr_card = section_card(
-            "⚡ 属性 / 角色熟练度 / 年龄强化",
-            row()
-                .child(
-                    button("apply_attr_grp", "⚡ 立即生效：写入属性", has_attr_sel).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            let pid = this.player_id();
-                            if pid == 0 {
-                                this.push_log("❌ 请先选择球员");
-                            } else {
-                                let patch = DirectPlayerWrite {
-                                    overall: this.perm_ovr99.then_some(99),
-                                    potential: this.perm_pot99.then_some(99),
-                                    all_attrs_99: this.perm_all99,
-                                    skill_moves: this.perm_5star.then_some(4),
-                                    weak_foot: this.perm_5star.then_some(5),
-                                    add_birthdate_days: this.perm_rejuv.then_some(5 * 365),
-                                    upgrade_roles_plusplus: this.perm_roles_plusplus,
-                                    ..Default::default()
-                                };
-                                this.write_and_persist_player(pid, &patch);
-                            }
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(button("oneclick_rpp", "⬆ 一键角色+全升++", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let pid = this.player_id();
-                        if pid == 0 {
-                            this.push_log("❌ 请先选择球员");
-                        } else {
-                            let patch = DirectPlayerWrite {
-                                upgrade_roles_plusplus: true,
-                                ..Default::default()
-                            };
-                            this.write_and_persist_player(pid, &patch);
-                        }
-                        cx.notify();
-                    },
-                )))
-                .child(button("oneclick_full99", "👑 一键全满(99+双5★+角色++)", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let pid = this.player_id();
-                        if pid == 0 {
-                            this.push_log("❌ 请先选择球员");
-                        } else {
-                            let patch = DirectPlayerWrite {
-                                overall: Some(99),
-                                potential: Some(99),
-                                all_attrs_99: true,
-                                skill_moves: Some(4),
-                                weak_foot: Some(5),
-                                upgrade_roles_plusplus: true,
-                                ..Default::default()
-                            };
-                            this.write_and_persist_player(pid, &patch);
-                        }
-                        cx.notify();
-                    },
-                ))),
-        )
-        .child(
-            row()
-                .child(button("p5s", "永久 5★花式+5★逆足", self.perm_5star).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_5star = !this.perm_5star; cx.notify(); },
-                )))
-                .child(button("ppot", "潜力 99", self.perm_pot99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_pot99 = !this.perm_pot99; cx.notify(); },
-                )))
-                .child(button("povr", "总评 99", self.perm_ovr99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_ovr99 = !this.perm_ovr99; cx.notify(); },
-                )))
-                .child(button("pall99", "全部 34 项能力 99", self.perm_all99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_all99 = !this.perm_all99; cx.notify(); },
-                )))
-                .child(button("prolepp", "⬆ 角色 + 全升 ++ (role1..9)", self.perm_roles_plusplus).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_roles_plusplus = !this.perm_roles_plusplus; cx.notify(); },
-                )))
-                .child(button("prej", "返老还童 (-5岁)", self.perm_rejuv).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| { this.perm_rejuv = !this.perm_rejuv; cx.notify(); },
-                ))),
-        );
-
-        // 分组卡 2：📍 可用位置（专属生效按钮）
-        let max_pos = self.trainer.cfg.database.position_fields.len().max(4);
-        let mut pos_row = row();
-        for &(name, id) in POSITIONS {
-            let idx = self.positions.iter().position(|p| *p == id);
-            let label = match idx {
-                Some(0) if !self.append_positions => format!("{name} (主)"),
-                Some(i) => format!("{name} ({})", i + 1),
-                None => name.to_string(),
-            };
-            pos_row = pos_row.child(
-                button(ElementId::NamedInteger("pos".into(), id as u64), label, idx.is_some()).on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(i) = this.positions.iter().position(|p| *p == id) {
-                            this.positions.remove(i);
-                        } else if this.positions.len() < max_pos {
-                            this.positions.push(id);
-                        } else {
-                            this.push_log(format!("最多选择 {max_pos} 个位置"));
-                        }
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
-        let pos_card = section_card(
-            format!("📍 可用位置 (已选 {}/{max_pos} 个)", self.positions.len()),
-            row()
-                .child(button("pos_app", "追加空槽位", self.append_positions).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.append_positions = true;
-                        cx.notify();
-                    },
-                )))
-                .child(button("pos_ovr", "覆盖全部位置", !self.append_positions).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.append_positions = false;
-                        cx.notify();
-                    },
-                )))
-                .child(button("pos_clr_grp", "清空", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.positions.clear();
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    button("apply_pos_grp", "📍 立即生效：写入位置", !self.positions.is_empty()).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let pid = this.player_id();
-                            if pid == 0 {
-                                this.push_log("❌ 请先选择球员");
-                            } else if this.positions.is_empty() {
-                                this.push_log("❌ 请至少选择 1 个位置");
-                            } else {
-                                let patch = DirectPlayerWrite {
-                                    positions: Some((this.positions.clone(), this.append_positions)),
-                                    ..Default::default()
-                                };
-                                this.write_and_persist_player(pid, &patch);
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
-        .child(pos_row);
-
-        // 分组卡 3：💚 状态 Form 与健康（专属生效按钮）
-        let mut form_row = row();
-        for (v, lbl) in [(0, "0 极差"), (1, "1 差"), (2, "2 偏低"), (3, "3 正常"), (4, "4 良好"), (5, "5 火热")] {
-            form_row = form_row.child(
-                button(ElementId::NamedInteger("fmv".into(), v as u64), lbl, self.form_val == v).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.form_val = v;
-                        this.apply_form = true;
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        form_row = form_row.child(
-            button("heal_pl", "🏥 同时治愈伤病 + 清红黄牌", self.heal_clear_cards).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    this.heal_clear_cards = !this.heal_clear_cards;
-                    cx.notify();
-                },
-            )),
-        );
-        let form_card = section_card(
-            "💚 比赛状态 Form & 伤病红黄牌",
-            row()
-                .child(
-                    button("apply_form_grp", "💚 立即生效：写入状态/健康", true).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            let pid = this.player_id();
-                            if pid == 0 {
-                                this.push_log("❌ 请先选择球员");
-                            } else {
-                                let patch = DirectPlayerWrite {
-                                    form: Some(this.form_val),
-                                    heal_and_clear_cards: this.heal_clear_cards,
-                                    ..Default::default()
-                                };
-                                this.write_and_persist_player(pid, &patch);
-                            }
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(button("quick_heal_5", "🔥 一键火热+治愈清牌", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let pid = this.player_id();
-                        if pid == 0 {
-                            this.push_log("❌ 请先选择球员");
-                        } else {
-                            this.form_val = 5;
-                            let patch = DirectPlayerWrite {
-                                form: Some(5),
-                                heal_and_clear_cards: true,
-                                ..Default::default()
-                            };
-                            this.write_and_persist_player(pid, &patch);
-                        }
-                        cx.notify();
-                    },
-                ))),
-        )
-        .child(form_row);
-
-        // 分组卡 4：✨ 比赛风格 PlayStyles / PlayStyle+（专属生效按钮）
-        let mut cat_row = row();
-        for cat in ["全部", "射门", "传球", "防守", "控球", "身体", "门将", "生涯"] {
-            let active = self.active_category.as_ref() == cat;
-            cat_row = cat_row.child(
-                button(SharedString::from(format!("cat_{cat}")), cat, active).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.active_category = cat.into();
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        let mut styles_row = row();
-        for d in self.styles.clone() {
-            if self.active_category.as_ref() != "全部" && d.category != self.active_category.as_ref() {
-                continue;
-            }
-            let bit = d.bit;
-            let normal = self.sel_styles.contains(&bit);
-            let plus = self.sel_styles_plus.contains(&bit);
-            let label = if plus { format!("★ {}+", d.name) } else { d.name.clone() };
-            let mut b = button(ElementId::NamedInteger("ps".into(), bit as u64), label, normal || plus);
-            if plus {
-                b = b.bg(rgb(GOLD));
-            }
-            styles_row = styles_row.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.sel_styles_plus.remove(&bit) {
-                } else if this.sel_styles.remove(&bit) {
-                    this.sel_styles_plus.insert(bit);
-                } else {
-                    this.sel_styles.insert(bit);
+                    );
                 }
-                cx.notify();
-            })));
-        }
-        let ps_norm_cnt = self.sel_styles.len();
-        let ps_plus_cnt = self.sel_styles_plus.len();
-        let style_card = section_card(
-            format!("✨ 比赛风格 PlayStyles (已选 {ps_norm_cnt} 普标 / {ps_plus_cnt} 金标 — 单击循环：普标 → ★金标 → 取消)"),
-            row()
-                .child(
-                    button(
-                        "rep_ps",
-                        if self.replace_playstyles_mem { "模式：完全覆盖" } else { "模式：追加保留原风格" },
-                        self.replace_playstyles_mem,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.replace_playstyles_mem = !this.replace_playstyles_mem;
-                        cx.notify();
-                    })),
-                )
-                .child(button("ps_clr_grp", "清空", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.sel_styles.clear();
-                        this.sel_styles_plus.clear();
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    button(
-                        "apply_ps_grp",
-                        "✨ 立即生效：写入 TDB 风格",
-                        ps_norm_cnt + ps_plus_cnt > 0 || self.replace_playstyles_mem,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let pid = this.player_id();
-                        if pid == 0 {
-                            this.push_log("❌ 请先选择球员");
-                        } else {
-                            let patch = DirectPlayerWrite {
-                                playstyles: Some(this.sel_styles.iter().copied().collect()),
-                                playstyles_plus: Some(this.sel_styles_plus.iter().copied().collect()),
-                                replace_playstyles: this.replace_playstyles_mem,
-                                ..Default::default()
-                            };
-                            this.write_and_persist_player(pid, &patch);
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(button("inject_ps2", "⚡ 局内注入我方全队", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let n: Vec<u32> = this.sel_styles.iter().copied().collect();
-                        let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
-                        let r = this.trainer.apply_playstyles_in_match(&n, &p);
-                        this.report(r);
-                        cx.notify();
-                    },
-                )))
-                .child(
-                    button("restore_ps2", "↩ 恢复局内风格", self.trainer.playstyles_modified()).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let r = this.trainer.restore_playstyles_in_match();
-                            this.report(r);
-                            cx.notify();
-                        }),
-                    ),
-                ),
-        )
-        .child(cat_row)
-        .child(styles_row);
 
-        // 分组卡 5：💾 跨重启持久化 & 原厂快照
-        let saved_cnt = self.saved_edits.players.len();
-        let auto_on = self.saved_edits.auto_reapply;
-        let persist_actions = row()
-            .child(
-                button(
-                    "toggle_auto_reapply",
-                    if auto_on { "🔄 重启自动重应用：开启" } else { "🔄 重启自动重应用：关闭" },
-                    auto_on,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.saved_edits.auto_reapply = !this.saved_edits.auto_reapply;
-                    this.persist_saved_edits();
-                    this.push_log(if this.saved_edits.auto_reapply {
-                        "已开启：下次重启游戏连接修改器时自动重应用已保存的球员修改"
+                let mut styles_row = row();
+                for d in self.styles.clone() {
+                    if self.active_category.as_ref() != "全部" && d.category != self.active_category.as_ref() {
+                        continue;
+                    }
+                    let bit = d.bit;
+                    let normal = self.sel_styles.contains(&bit);
+                    let plus = self.sel_styles_plus.contains(&bit);
+                    let (bg, border, fg, label) = if plus {
+                        (0x362b12, GOLD, GOLD, format!("★ {}+", d.name))
+                    } else if normal {
+                        (0x16322b, ACCENT, ACCENT, format!("✓ {}", d.name))
                     } else {
-                        "已关闭重启自动重应用 (仍可随时手动重应用或恢复原厂)"
-                    });
-                    cx.notify();
-                })),
-            )
-            .child(
-                button("reapply_saved", format!("🔁 立即重应用 ({saved_cnt}人)"), false).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.reapply_all_saved(false);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                danger_button("restore_all_saved", format!("↩ 全部还原原厂 ({saved_cnt}人)"), saved_cnt > 0)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.restore_all_saved_players();
-                        cx.notify();
-                    })),
-            );
+                        (BTN, 0x363e52, TEXT, d.name.clone())
+                    };
+                    styles_row = styles_row.child(
+                        div()
+                            .id(ElementId::NamedInteger("ps".into(), bit as u64))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(bg))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .text_color(rgb(fg))
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(move |s| if !normal && !plus { s.bg(rgb(BTN_HOVER)) } else { s })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.sel_styles_plus.remove(&bit) {
+                                } else if this.sel_styles.remove(&bit) {
+                                    this.sel_styles_plus.insert(bit);
+                                } else {
+                                    this.sel_styles.insert(bit);
+                                }
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
 
-        let mut saved_chips = row().child(div().text_xs().text_color(rgb(DIM)).child(if saved_cnt > 0 {
-            "已存档球员（点击载入）："
-        } else {
-            "每次生效都会自动保存原厂快照到 fc27_player_edits.toml，重启游戏不丢失且可随时 100% 还原"
-        }));
-        for entry in self.saved_edits.players.iter() {
-            let pid = entry.player_id;
-            let active = cur_pid == pid;
-            let lbl = format!("{} [{}]", entry.name, pid);
-            saved_chips = saved_chips.child(
-                button(ElementId::NamedInteger("svpl".into(), pid as u64), lbl, active).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.select_saved_player(pid);
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        let persist_card = section_card(
-            "💾 跨重启持久修改 & 原厂快照 (fc27_player_edits.toml)",
-            persist_actions,
-        )
-        .child(saved_chips);
+                let ps_norm_cnt = self.sel_styles.len();
+                let ps_plus_cnt = self.sel_styles_plus.len();
+                let mode_row = row()
+                    .child(div().text_xs().text_color(rgb(DIM)).child("写入方式："))
+                    .child(
+                        pos_radio("rep_ps_app", "追加（保留原风格）", !self.replace_playstyles_mem).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.replace_playstyles_mem = false;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        pos_radio("rep_ps_ovr", "完全覆盖（仅保留所选）", self.replace_playstyles_mem).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.replace_playstyles_mem = true;
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                let ps_summary = format!(
+                    "已选 {ps_norm_cnt} 普标 / {ps_plus_cnt} 金标（单击循环：普标 → ★金标 → 取消）"
+                );
+                let can_write_ps = ps_norm_cnt + ps_plus_cnt > 0 || self.replace_playstyles_mem;
 
-        panel("👤 球员纯内存直改 — 按功能分组独立生效，互不误覆盖")
-            .child(target_bar)
-            .child(attr_card)
-            .child(pos_card)
-            .child(form_card)
-            .child(style_card)
-            .child(persist_card)
+                let tdb_ps_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(cat_row)
+                    .child(styles_row)
+                    .child(mode_row)
+                    .child(action_footer(
+                        ps_summary,
+                        row()
+                            .child(button("ps_clr_grp", "清空已选", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    this.sel_styles.clear();
+                                    this.sel_styles_plus.clear();
+                                    cx.notify();
+                                },
+                            )))
+                            .child(commit_btn("apply_ps_grp", "✓ 立即生效：写入球员 TDB", can_write_ps).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        let patch = DirectPlayerWrite {
+                                            playstyles: Some(this.sel_styles.iter().copied().collect()),
+                                            playstyles_plus: Some(this.sel_styles_plus.iter().copied().collect()),
+                                            replace_playstyles: this.replace_playstyles_mem,
+                                            ..Default::default()
+                                        };
+                                        this.write_and_persist_player(pid, &patch);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    ));
+
+                // 单独隔开：比赛局内临时全队注入（不和单人 TDB 写入混在一排）
+                let match_inject_bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_md()
+                    .bg(rgb(0x181c26))
+                    .border_1()
+                    .border_color(rgb(0x2a3142))
+                    .child(div().text_xs().text_color(rgb(DIM)).child(
+                        "⚽ 比赛进行中专用：也可把上方已选风格直接临时注入我方场上 11 人（仅本场生效，不改存档）",
+                    ))
+                    .child(
+                        row()
+                            .child(button("inject_ps2", "⚡ 局内注入我方全队", false).on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
+                                    let n: Vec<u32> = this.sel_styles.iter().copied().collect();
+                                    let p: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
+                                    let r = this.trainer.apply_playstyles_in_match(&n, &p);
+                                    this.report(r);
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                button("restore_ps2", "↩ 恢复局内风格", self.trainer.playstyles_modified()).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        let r = this.trainer.restore_playstyles_in_match();
+                                        this.report(r);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(tdb_ps_card)
+                    .child(match_inject_bar)
+            }
+
+            PlayerSubTab::Snapshots => {
+                let auto_on = self.saved_edits.auto_reapply;
+                let mut saved_chips = row().child(div().text_xs().text_color(rgb(DIM)).child(if saved_cnt > 0 {
+                    "已记录的球员（点击载入到编辑器，可单独还原原厂）："
+                } else {
+                    "每次修改球员都会自动在同目录 fc27_player_edits.toml 留存原厂快照，重启游戏可自动补回且随时可 100% 还原"
+                }));
+                for entry in self.saved_edits.players.iter() {
+                    let pid = entry.player_id;
+                    let active = cur_pid == pid;
+                    let lbl = format!("{} [{}]", entry.name, pid);
+                    saved_chips = saved_chips.child(
+                        button(ElementId::NamedInteger("svpl".into(), pid as u64), lbl, active).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.select_saved_player(pid);
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("跨重启持久修改 & 原厂快照管理 (fc27_player_edits.toml)"),
+                    )
+                    .child(
+                        row()
+                            .child(switch_btn("toggle_auto_reapply", "重启自动重应用", auto_on).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.saved_edits.auto_reapply = !this.saved_edits.auto_reapply;
+                                    this.persist_saved_edits();
+                                    this.push_log(if this.saved_edits.auto_reapply {
+                                        "已开启：下次重启游戏自动连接时将自动重应用已保存修改"
+                                    } else {
+                                        "已关闭重启自动重应用"
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(button("reapply_saved", format!("🔁 立即重应用 ({saved_cnt}人)"), false).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.reapply_all_saved(false);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                danger_button("restore_all_saved", format!("↩ 全部还原原厂 ({saved_cnt}人)"), saved_cnt > 0)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.restore_all_saved_players();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(saved_chips)
+            }
+        };
+
+        panel("👤 球员纯内存直改 — 上方配置选项 · 底部唯一绿色按钮执行生效")
+            .child(player_header)
+            .child(sub_body)
     }
 
     fn render_career_tab(&self, cx: &mut Context<Self>) -> Div {
         let cm_status = match &self.catalog {
             Some(cat) => match &cat.career_team {
                 Some((tid, name)) => format!(
-                    "已自动识别当前生涯球队: {name} (ID {tid}) | 青训学院: {} 人",
+                    "已自动识别当前生涯球队：{name} (ID {tid})  ·  青训学院：{} 人",
                     cat.youth_player_ids.len()
                 ),
-                None => "内存库已加载，但未检测到生涯存档球队 (请先进入生涯模式存档后点重新扫描)".into(),
+                None => "内存库已加载，但未检测到生涯存档球队（请先进入生涯存档后点刷新）".into(),
             },
-            None => "尚未加载内存库 — 点击任意「立即生效」按钮时会自动扫描当前生涯存档".into(),
+            None => "进入生涯存档后将自动识别球队；点击下方生效按钮时也会自动扫描".into(),
         };
 
         let unlock_xfer = self.trainer.unlock_transfers_enabled;
@@ -2784,110 +3183,149 @@ impl TrainerApp {
         let coach_5star = self.trainer.coach_market_5star;
         let inst_scout = self.trainer.instant_scout_enabled;
 
-        // 卡片 1：实时 Hook 开关（点击即刻生效，无需额外确认）
-        let transfer_panel = panel("🔓 生涯实时规则开关 (点击即刻生效，关闭即还原 — 无需额外点确认)")
+        // 卡片 1：实时开关（点击即刻生效）
+        let transfer_panel = panel("🔓 生涯实时开关（点击即刻生效，关闭即还原 — 无需额外点确认）")
             .child(
                 row()
-                    .child(
-                        button(
-                            "unlock_xfer",
-                            if unlock_xfer {
-                                "● 去掉转会/签约限制 + 兴趣极高：开启"
-                            } else {
-                                "○ 去掉转会/签约限制 + 兴趣极高"
-                            },
-                            unlock_xfer,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .child(switch_btn("unlock_xfer", "去掉转会限制 + 兴趣极高", unlock_xfer).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_unlock_transfers(!unlock_xfer);
                             this.report(r);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "expand_squad_cap",
-                            if squad_cap {
-                                "● 扩充球队人数上限 (52 → 200人)：开启"
-                            } else {
-                                "○ 扩充球队人数上限 (52 → 200人)"
-                            },
-                            squad_cap,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        }),
+                    ))
+                    .child(switch_btn("expand_squad_cap", "球队人数上限 52→200", squad_cap).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_expand_squad_cap(!squad_cap);
                             this.report(r);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "unlim_coach",
-                            if unlim_coach {
-                                "● 雇佣教练不限数量 (99槽位)：开启"
-                            } else {
-                                "○ 雇佣教练不限数量 (99槽位)"
-                            },
-                            unlim_coach,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        }),
+                    ))
+                    .child(switch_btn("unlim_coach", "雇佣教练不限数量(99)", unlim_coach).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_unlimited_coach_slots(!unlim_coach);
                             this.report(r);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "coach_5star",
-                            if coach_5star {
-                                "● 教练市场全员 5★ + 专家：开启"
-                            } else {
-                                "○ 教练市场全员 5★ + 专家"
-                            },
-                            coach_5star,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        }),
+                    ))
+                    .child(switch_btn("coach_5star", "教练市场全员 5★+专家", coach_5star).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_coach_market_5star(!coach_5star);
                             this.report(r);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        button(
-                            "inst_scout",
-                            if inst_scout {
-                                "● 全球员瞬间探查完毕 (直接谈判)：开启"
-                            } else {
-                                "○ 全球员瞬间探查完毕 (直接谈判)"
-                            },
-                            inst_scout,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        }),
+                    ))
+                    .child(switch_btn("inst_scout", "全球员瞬间探查完毕", inst_scout).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_instant_scout(!inst_scout);
                             this.report(r);
                             cx.notify();
-                        })),
-                    ),
+                        }),
+                    )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：以上 5 项均为纯内存实时开关，点亮即生效；人数扩充解除 52 人签约限制与自动裁员（排兵布阵表仍为 52 格，超出球员在阵容中心）。",
+                "说明：人数扩充解除 52 人签约限制与自动裁员（排兵布阵表引擎硬上限仍为 52 格，超出球员在阵容中心）。",
             ));
 
-        // 卡片 2 & 3：批量写入卡片（按组独立生效）
+        // 卡片 2：我方全队批量直改（上方纯勾选，底部独立生效栏）
         let c = &self.career;
-        let has_squad_sel = c.team_max_form_and_heal
-            || c.team_anti_aging
-            || c.team_5star_all
-            || c.team_roles_plusplus
-            || c.team_potential_99
-            || c.team_all_99
-            || c.team_apply_playstyles;
-        let squad_card = section_card(
-            "⚡ 我方全队批量直改",
-            row()
-                .child(
-                    button("run_cm_squad", "⚡ 立即生效：强化我方全队", has_squad_sel).on_click(cx.listener(
+        let mut sq_sel = Vec::new();
+        if c.team_max_form_and_heal { sq_sel.push("火热+满体+治愈"); }
+        if c.team_anti_aging { sq_sel.push("防衰退"); }
+        if c.team_5star_all { sq_sel.push("全队双5★"); }
+        if c.team_roles_plusplus { sq_sel.push("角色全++"); }
+        if c.team_potential_99 { sq_sel.push("潜力99"); }
+        if c.team_all_99 { sq_sel.push("全能力99"); }
+        if c.team_apply_playstyles { sq_sel.push("赋予已选风格"); }
+        let has_squad_sel = !sq_sel.is_empty();
+        let sq_summary = if has_squad_sel {
+            format!("待写入我方全队：{}", sq_sel.join(" · "))
+        } else {
+            "请在上方勾选要对全队生效的项目".into()
+        };
+
+        let squad_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x2f374a))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("⚡ 我方全队批量强化"),
+            )
+            .child(
+                row()
+                    .child(option_chip("cm_fm", "状态火热 + 士气/经验/体能拉满 + 治愈清牌", c.team_max_form_and_heal).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.career.team_max_form_and_heal = !this.career.team_max_form_and_heal;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(option_chip("cm_age", "老将防衰退 (-5岁+锁潜力)", c.team_anti_aging).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
+                            this.career.team_anti_aging = !this.career.team_anti_aging;
+                            cx.notify();
+                        },
+                    )))
+                    .child(option_chip("cm_5s", "全队双 5★", c.team_5star_all).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.career.team_5star_all = !this.career.team_5star_all;
+                            cx.notify();
+                        },
+                    )))
+                    .child(option_chip("cm_rpp", "全队角色 + 全升 ++", c.team_roles_plusplus).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.career.team_roles_plusplus = !this.career.team_roles_plusplus;
+                            cx.notify();
+                        },
+                    )))
+                    .child(option_chip("cm_pot", "全队潜力 99", c.team_potential_99).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.career.team_potential_99 = !this.career.team_potential_99;
+                            cx.notify();
+                        },
+                    )))
+                    .child(option_chip("cm_all99", "全队总评 + 34项能力 99", c.team_all_99).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.career.team_all_99 = !this.career.team_all_99;
+                            cx.notify();
+                        },
+                    )))
+                    .child(option_chip("cm_ps", "全队赋予已选风格", c.team_apply_playstyles).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.career.team_apply_playstyles = !this.career.team_apply_playstyles;
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(action_footer(
+                sq_summary,
+                row()
+                    .child(button("quick_cm_heal", "💯 快捷一键满状态+治愈", false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            if this.ensure_catalog_loaded() {
+                                let batch = CareerBatchWrite {
+                                    team_max_form_and_heal: true,
+                                    ..Default::default()
+                                };
+                                let res = match this.catalog.as_mut() {
+                                    Some(cat) => this.trainer.write_career_batch(cat, &batch, &[], &[]),
+                                    None => Err(anyhow::anyhow!("内存数据库未就绪")),
+                                };
+                                this.report(res);
+                            }
+                            cx.notify();
+                        },
+                    )))
+                    .child(commit_btn("run_cm_squad", "✓ 立即生效：写入我方全队", has_squad_sel).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
                             if this.ensure_catalog_loaded() {
                                 let batch = CareerBatchWrite {
                                     team_max_form_and_heal: this.career.team_max_form_and_heal,
@@ -2909,79 +3347,61 @@ impl TrainerApp {
                                 this.report(res);
                             }
                             cx.notify();
-                        },
+                        }),
                     )),
-                )
-                .child(button("quick_cm_heal", "💯 一键全队火热+满体+治愈", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        if this.ensure_catalog_loaded() {
-                            let batch = CareerBatchWrite {
-                                team_max_form_and_heal: true,
-                                ..Default::default()
-                            };
-                            let res = match this.catalog.as_mut() {
-                                Some(cat) => this.trainer.write_career_batch(cat, &batch, &[], &[]),
-                                None => Err(anyhow::anyhow!("内存数据库未就绪")),
-                            };
-                            this.report(res);
-                        }
-                        cx.notify();
-                    },
-                ))),
-        )
-        .child(
-            row()
-                .child(button("cm_fm", "💯 状态火热+士气/经验/体能拉满+治愈清牌", c.team_max_form_and_heal).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.career.team_max_form_and_heal = !this.career.team_max_form_and_heal;
-                        cx.notify();
-                    }),
-                ))
-                .child(button("cm_age", "🛡 老将防衰退 (-5岁+锁潜力)", c.team_anti_aging).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_anti_aging = !this.career.team_anti_aging;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_5s", "⭐ 全队双 5★", c.team_5star_all).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_5star_all = !this.career.team_5star_all;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_rpp", "⬆ 全队角色 + 全升 ++", c.team_roles_plusplus).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_roles_plusplus = !this.career.team_roles_plusplus;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_pot", "🚀 全队潜力 99", c.team_potential_99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_potential_99 = !this.career.team_potential_99;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_all99", "👑 全队总评+34项能力 99", c.team_all_99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_all_99 = !this.career.team_all_99;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_ps", "✨ 全队赋予已选风格", c.team_apply_playstyles).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.team_apply_playstyles = !this.career.team_apply_playstyles;
-                        cx.notify();
-                    },
-                ))),
-        );
+            ));
 
+        // 卡片 3：青训学院 & 俱乐部评级
         let has_club_sel = c.youth_potential_99 || c.boost_club_rating;
-        let club_card = section_card(
-            "🌱 青训学院 & 俱乐部评级",
-            row()
-                .child(
-                    button("run_cm_club", "🌱 立即生效：强化青训与俱乐部", has_club_sel).on_click(cx.listener(
+        let club_summary = match (c.youth_potential_99, c.boost_club_rating) {
+            (true, true) => "待写入：青训全员潜力 99 · 俱乐部估值/盈利/青训评级拉满",
+            (true, false) => "待写入：青训全员潜力 99",
+            (false, true) => "待写入：俱乐部估值/盈利/青训评级拉满",
+            (false, false) => "请在上方勾选要强化的青训或俱乐部项目",
+        };
+        let club_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x2f374a))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("🌱 青训学院 & 俱乐部评级"),
+            )
+            .child(
+                row()
+                    .child(option_chip("cm_yth", "青训学院全员潜力 99 (无衰减)", c.youth_potential_99).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.career.youth_potential_99 = !this.career.youth_potential_99;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(option_chip("cm_club", "俱乐部估值 / 盈利 / 青训评级拉满", c.boost_club_rating).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.career.boost_club_rating = !this.career.boost_club_rating;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(action_footer(
+                club_summary,
+                row()
+                    .child(button("reload_cm", "🔄 重新扫描存档", false).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
+                            this.catalog = None;
+                            this.ensure_catalog_loaded();
+                            cx.notify();
+                        },
+                    )))
+                    .child(commit_btn("run_cm_club", "✓ 立即生效：写入青训与俱乐部", has_club_sel).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
                             if this.ensure_catalog_loaded() {
                                 let batch = CareerBatchWrite {
                                     youth_potential_99: this.career.youth_potential_99,
@@ -2995,34 +3415,11 @@ impl TrainerApp {
                                 this.report(res);
                             }
                             cx.notify();
-                        },
+                        }),
                     )),
-                )
-                .child(button("reload_cm", "🔄 重新扫描生涯存档", false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.catalog = None;
-                        this.ensure_catalog_loaded();
-                        cx.notify();
-                    },
-                ))),
-        )
-        .child(
-            row()
-                .child(button("cm_yth", "🌱 青训学院全员潜力 99 (无衰减)", c.youth_potential_99).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.career.youth_potential_99 = !this.career.youth_potential_99;
-                        cx.notify();
-                    },
-                )))
-                .child(button("cm_club", "🏛 俱乐部估值 / 盈利 / 青训评级拉满", c.boost_club_rating).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.career.boost_club_rating = !this.career.boost_club_rating;
-                        cx.notify();
-                    }),
-                )),
-        );
+            ));
 
-        let batch_panel = panel("🏆 生涯模式纯内存批量强化 (修改后保存存档即永久生效)")
+        let batch_panel = panel("🏆 生涯模式纯内存批量强化（修改后保存存档即永久生效）")
             .child(div().text_sm().text_color(rgb(ACCENT)).child(cm_status))
             .child(squad_card)
             .child(club_card);
@@ -3060,7 +3457,6 @@ impl TrainerApp {
 
 impl Render for TrainerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let attached = self.trainer.is_attached();
         let upd_snapshot = self.update_state.lock().clone();
         let upd_btn = match upd_snapshot {
             UpdateUiState::Checking => button("upd_btn", "🔍 检查更新中...", false),
@@ -3107,6 +3503,31 @@ impl Render for TrainerApp {
             ),
         };
 
+        let pid_opt = self.trainer.attached_pid();
+        let conn_pill = match pid_opt {
+            Some(pid) => div()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x15352b))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(ACCENT))
+                .child(format!("● 已自动连接 · PID {pid}")),
+            None => div()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(rgb(0x2c2618))
+                .border_1()
+                .border_color(rgb(GOLD))
+                .text_xs()
+                .text_color(rgb(GOLD))
+                .child("◌ 自动等待 FC27.exe..."),
+        };
+
         let header = div()
             .flex()
             .flex_row()
@@ -3139,33 +3560,16 @@ impl Render for TrainerApp {
                             .text_color(rgb(ACCENT))
                             .child(format!("v{}", updater::CURRENT_VERSION)),
                     )
-                    .child(
-                        button("attach", if attached { "重新连接" } else { "连接 FC27.exe" }, !attached).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.catalog = None;
-                                let r = this.trainer.attach();
-                                let ok = r.is_ok();
-                                this.report(r);
-                                this.refresh_match_status();
-                                if ok && this.saved_edits.auto_reapply && !this.saved_edits.players.is_empty() {
-                                    this.pending_auto_reapply = true;
-                                    this.reapply_all_saved(true);
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(button("refresh", "刷新", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.refresh_match_status();
+                    .child(conn_pill)
+                    .child(button("refresh", "↻ 刷新", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if !this.trainer.is_attached() {
+                            this.try_auto_attach();
+                        } else {
+                            this.refresh_match_status();
+                        }
                         cx.notify();
                     })))
-                    .child(upd_btn)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(if attached { ACCENT } else { DIM }))
-                            .child(if attached { "● 已连接" } else { "○ 未连接" }),
-                    ),
+                    .child(upd_btn),
             )
             .child(div().text_sm().text_color(rgb(TEXT)).child(self.match_status.clone()));
 
@@ -3176,6 +3580,9 @@ impl Render for TrainerApp {
             })))
             .child(button("tab_db", "🔍 内存球员库", self.tab == Tab::Browser).on_click(cx.listener(|t, _, _, cx| {
                 t.tab = Tab::Browser;
+                if t.catalog.is_none() && t.trainer.is_attached() {
+                    t.ensure_catalog_loaded();
+                }
                 cx.notify();
             })))
             .child(button("tab_p", "👤 球员编辑", self.tab == Tab::Player).on_click(cx.listener(|t, _, _, cx| {
@@ -3184,6 +3591,9 @@ impl Render for TrainerApp {
             })))
             .child(button("tab_c", "🏆 生涯模式", self.tab == Tab::Career).on_click(cx.listener(|t, _, _, cx| {
                 t.tab = Tab::Career;
+                if t.catalog.is_none() && t.trainer.is_attached() {
+                    t.ensure_catalog_loaded();
+                }
                 cx.notify();
             })))
             .child(button("tab_l", "⌨ 热键 / 日志", self.tab == Tab::Log).on_click(cx.listener(|t, _, _, cx| {

@@ -397,6 +397,14 @@ impl Trainer {
         self.proc.as_ref().is_some_and(|p| p.is_alive())
     }
 
+    pub fn attached_pid(&self) -> Option<u32> {
+        self.proc.as_ref().and_then(|p| p.is_alive().then_some(p.pid))
+    }
+
+    pub fn has_stale_proc(&self) -> bool {
+        self.proc.as_ref().is_some_and(|p| !p.is_alive())
+    }
+
     pub fn team_mode(&self) -> String {
         self.team_mode.lock().clone()
     }
