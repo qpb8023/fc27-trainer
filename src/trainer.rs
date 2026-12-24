@@ -70,17 +70,6 @@ struct TimerPatch {
     original: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
-pub struct CameraStadiumInfo {
-    pub camera_name: String,
-    pub transition_speed: f32,
-    pub lookat_active: bool,
-    pub lookat_pos: [f32; 3],
-    pub stadium_id: i32,
-    pub half_length_min: i32,
-    pub cpu_difficulty: i32,
-}
-
 #[derive(Clone)]
 struct RulesBackup {
     addr: usize,
@@ -359,7 +348,6 @@ impl Trainer {
         let _ = self.set_unlimited_coach_slots(false);
         let _ = self.set_coach_market_5star(false);
         let _ = self.set_instant_scout(false);
-        let _ = self.set_camera_lookat(None);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
         self.our_stamina_flag.store(false, Ordering::Relaxed);
@@ -1967,71 +1955,11 @@ impl Trainer {
         Ok(format!("局内 CPU 难度已切换为: {name} (Lv.{lvl})"))
     }
 
-    // ============================================================
-    // 20. Cat 2: 读取当前镜头与球场信息 (cam_sys = *(*g_Gameplay + 0x60))
-    // ============================================================
-    pub fn read_camera_stadium_info(&self) -> Option<CameraStadiumInfo> {
+    /// 读取当前局内 CPU 难度等级 (MatchData + 0xFF34)
+    pub fn read_cpu_difficulty(&self) -> Option<i32> {
         let p = self.proc.as_ref()?;
-        let (stadium_id, half_length_min, cpu_difficulty) = match get_match_data(p, self.gameplay_ptr_addr) {
-            Ok(md) => (
-                p.read::<i32>(md + 0xFF04).unwrap_or(0),
-                p.read::<i32>(md + 0xFF24).unwrap_or(0),
-                p.read::<i32>(md + 0xFF34).unwrap_or(0),
-            ),
-            Err(_) => return None,
-        };
-        let (camera_name, transition_speed, lookat_active, lookat_pos) =
-            match get_cam_sys(p, self.gameplay_ptr_addr) {
-                Ok(cam) => (
-                    read_eastl_string(p, cam + 0xB0).unwrap_or_else(|| "默认".into()),
-                    p.read::<f32>(cam + 0x68).unwrap_or(0.0),
-                    p.read::<u8>(cam + 0xA0).unwrap_or(0) != 0,
-                    [
-                        p.read::<f32>(cam + 0x90).unwrap_or(0.0),
-                        p.read::<f32>(cam + 0x94).unwrap_or(0.0),
-                        p.read::<f32>(cam + 0x98).unwrap_or(0.0),
-                    ],
-                ),
-                Err(_) => ("当前模式未开放镜头覆盖".into(), 0.0, false, [0.0; 3]),
-            };
-        Some(CameraStadiumInfo {
-            camera_name,
-            transition_speed,
-            lookat_active,
-            lookat_pos,
-            stadium_id,
-            half_length_min,
-            cpu_difficulty,
-        })
-    }
-
-    /// Cat 2: 调整镜头过渡平滑时长 (cam_sys + 0x68, 单位秒)
-    pub fn set_camera_transition_speed(&self, sec: f32) -> Result<String> {
-        let p = self.proc()?;
-        let cam = get_cam_sys(&p, self.gameplay_ptr_addr)?;
-        let v = sec.clamp(0.0, 10.0);
-        p.write::<f32>(cam + 0x68, v)?;
-        Ok(format!("镜头切换过渡时长已设为 {v:.2} 秒"))
-    }
-
-    /// Cat 2: 镜头自由注视点覆盖 (lxSetCameraLookatPos @ 0x6DB04EC: cam_sys+0x90 & +0xA0)
-    pub fn set_camera_lookat(&self, pos: Option<[f32; 3]>) -> Result<String> {
-        let p = self.proc()?;
-        let cam = get_cam_sys(&p, self.gameplay_ptr_addr)?;
-        match pos {
-            Some([x, y, z]) => {
-                p.write::<f32>(cam + 0x90, x)?;
-                p.write::<f32>(cam + 0x94, y)?;
-                p.write::<f32>(cam + 0x98, z)?;
-                p.write::<f32>(cam + 0x9C, 0.0)?;
-                p.write::<u8>(cam + 0xA0, 1)?;
-                Ok(format!("已锁定镜头注视点 ({x:.1}, {y:.1}, {z:.1})"))
-            }
-            None => {
-                p.write::<u8>(cam + 0xA0, 0)?;
-                Ok("已恢复镜头默认跟随足球".into())
-            }
-        }
+        let md = get_match_data(p, self.gameplay_ptr_addr).ok()?;
+        p.read::<i32>(md + 0xFF34).ok()
     }
 
     // ============================================================
@@ -2399,42 +2327,6 @@ fn get_player_manager(p: &GameProcess, mg: usize) -> Result<usize> {
         bail!("MatchWorld 为空");
     }
     Ok(world as usize + 0xD278)
-}
-
-fn get_cam_sys(p: &GameProcess, _mg_ptr_addr: usize) -> Result<usize> {
-    // Lua 镜头上下文仅在训练/技巧赛激活 (0xD38BEF0)
-    let gp: u64 = p.read(p.module_base + 0xD38BEF0)?;
-    if !is_valid_ptr(gp) {
-        bail!("当前比赛模式未激活 CameraSystem 覆盖接口");
-    }
-    let p0: u64 = p.read(gp as usize)?;
-    if !is_valid_ptr(p0) {
-        bail!("GameplaySys 为空");
-    }
-    let cam: u64 = p.read(p0 as usize + 0x60)?;
-    if !is_valid_ptr(cam) {
-        bail!("CameraSystem 为空");
-    }
-    Ok(cam as usize)
-}
-
-/// 读取 EA `eastl::string` (SSO: 若 [addr+0x0F] & 0x80 != 0 则为堆指针 [addr+0x00]，否则内联)
-fn read_eastl_string(p: &GameProcess, addr: usize) -> Option<String> {
-    let mut raw = [0u8; 24];
-    p.read_bytes(addr, &mut raw).ok()?;
-    if (raw[15] & 0x80) != 0 {
-        let ptr = u64::from_le_bytes(raw[0..8].try_into().ok()?);
-        if !is_valid_ptr(ptr) {
-            return None;
-        }
-        let mut buf = [0u8; 64];
-        p.read_bytes(ptr as usize, &mut buf).ok()?;
-        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        Some(String::from_utf8_lossy(&buf[..nul]).to_string())
-    } else {
-        let nul = raw[..15].iter().position(|&b| b == 0).unwrap_or(15);
-        Some(String::from_utf8_lossy(&raw[..nul]).to_string())
-    }
 }
 
 fn get_score_table(p: &GameProcess, rules: usize) -> Result<usize> {

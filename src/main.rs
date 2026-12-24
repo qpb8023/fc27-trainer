@@ -15,7 +15,7 @@ use gpui::{
 use std::collections::BTreeSet;
 use std::time::Duration;
 use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile, FREE_AGENTS_TEAM_ID};
-use trainer::{beep, CameraStadiumInfo, HotkeyPoller, Trainer};
+use trainer::{beep, HotkeyPoller, Trainer};
 
 // ---------------- 配色 ----------------
 const BG: u32 = 0x11141a;
@@ -32,7 +32,6 @@ const DIM: u32 = 0x8b93a6;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Match,
-    Camera,
     Browser,
     Player,
     Career,
@@ -57,13 +56,10 @@ struct TrainerApp {
     log: Vec<SharedString>,
     match_status: SharedString,
     human_teams: Vec<u32>,
-    cam_info: Option<CameraStadiumInfo>,
+    cpu_difficulty: i32,
     hotkeys_enabled: bool,
     // 比赛页输入
     jump_min_str: String,
-    // 镜头页坐标
-    lookat_pos: [f32; 3],
-    cam_trans_sec: f32,
     // 内存球员库 (TDB)
     catalog: Option<PlayerCatalog>,
     search_query: String,
@@ -171,11 +167,9 @@ impl TrainerApp {
             log: init_log,
             match_status: "未连接".into(),
             human_teams: Vec::new(),
-            cam_info: None,
+            cpu_difficulty: -1,
             hotkeys_enabled: true,
             jump_min_str: "89".into(),
-            lookat_pos: [0.0, 20.0, 0.0],
-            cam_trans_sec: 1.0,
             catalog: None,
             search_query: String::new(),
             only_career_team: false,
@@ -811,10 +805,10 @@ impl TrainerApp {
         if !self.trainer.is_attached() {
             self.match_status = "未连接".into();
             self.human_teams.clear();
-            self.cam_info = None;
+            self.cpu_difficulty = -1;
         } else {
             self.trainer.sync_match_rules();
-            self.cam_info = self.trainer.read_camera_stadium_info();
+            self.cpu_difficulty = self.trainer.read_cpu_difficulty().unwrap_or(-1);
             if let Some(info) = self.trainer.read_match_info() {
                 self.human_teams = info.human_teams.clone();
                 self.match_status = info.format_summary().into();
@@ -1416,7 +1410,7 @@ impl TrainerApp {
             );
         }
 
-        let cur_diff = self.cam_info.as_ref().map(|c| c.cpu_difficulty).unwrap_or(-1);
+        let cur_diff = self.cpu_difficulty;
         let mut diff_row = row().child(div().text_sm().text_color(rgb(DIM)).child("局内实时 CPU 难度："));
         for &(lvl, name, _) in DIFFICULTY_LEVELS {
             diff_row = diff_row.child(
@@ -1446,118 +1440,6 @@ impl TrainerApp {
             .child(stamina_panel)
             .child(boost_panel)
             .child(fun_panel)
-    }
-
-    fn render_camera_tab(&self, cx: &mut Context<Self>) -> Div {
-        let info_line = match &self.cam_info {
-            Some(c) => format!(
-                "当前镜头: {} | 过渡: {:.2}s | 注视点覆盖: {} ({:.1}, {:.1}, {:.1}) | 球场ID: {} | 半场: {}分钟",
-                c.camera_name,
-                c.transition_speed,
-                if c.lookat_active { "开启" } else { "关闭" },
-                c.lookat_pos[0],
-                c.lookat_pos[1],
-                c.lookat_pos[2],
-                c.stadium_id,
-                c.half_length_min,
-            ),
-            None => "未在比赛中 (进入球场后自动读取实时镜头与球场信息)".into(),
-        };
-
-        let mut trans_row = row().child(div().text_sm().text_color(rgb(DIM)).child("镜头切换平滑时长："));
-        for (i, (sec, lbl)) in [
-            (0.0f32, "0.0s 瞬切"),
-            (0.5, "0.5s 快速"),
-            (1.0, "1.0s 默认"),
-            (2.5, "2.5s 电影平滑"),
-            (5.0, "5.0s 超慢镜"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            trans_row = trans_row.child(
-                button(ElementId::NamedInteger("ctrn".into(), i as u64), lbl, (self.cam_trans_sec - sec).abs() < 0.05)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.cam_trans_sec = sec;
-                        let r = this.trainer.set_camera_transition_speed(sec);
-                        this.report(r);
-                        this.refresh_match_status();
-                        cx.notify();
-                    })),
-            );
-        }
-
-        let lookat_presets: &[(&str, Option<[f32; 3]>)] = &[
-            ("🔄 恢复默认跟球", None),
-            ("🏟 中圈全景 (0, 10, 0)", Some([0.0, 10.0, 0.0])),
-            ("🥅 左侧禁区 (-140, 6, 0)", Some([-140.0, 6.0, 0.0])),
-            ("🥅 右侧禁区 (140, 6, 0)", Some([140.0, 6.0, 0.0])),
-            ("🚩 场边低机位 (0, 2, 100)", Some([0.0, 2.0, 100.0])),
-        ];
-        let mut lookat_row = row().child(div().text_sm().text_color(rgb(DIM)).child("导演自由注视点 (内存直改)："));
-        for (i, &(lbl, pos)) in lookat_presets.iter().enumerate() {
-            lookat_row = lookat_row.child(
-                button(ElementId::NamedInteger("lkp".into(), i as u64), lbl, false).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        if let Some(p) = pos {
-                            this.lookat_pos = p;
-                        }
-                        let r = this.trainer.set_camera_lookat(pos);
-                        this.report(r);
-                        this.refresh_match_status();
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-
-        let nudge_row = row()
-            .child(div().text_sm().text_color(rgb(DIM)).child(format!(
-                "当前注视坐标: X={:.0} Y={:.0} Z={:.0}",
-                self.lookat_pos[0], self.lookat_pos[1], self.lookat_pos[2]
-            )))
-            .child(button("nx_m", "X -20", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[0] -= 20.0;
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })))
-            .child(button("nx_p", "X +20", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[0] += 20.0;
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })))
-            .child(button("ny_m", "高度 -5", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[1] = (t.lookat_pos[1] - 5.0).max(0.0);
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })))
-            .child(button("ny_p", "高度 +5", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[1] += 5.0;
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })))
-            .child(button("nz_m", "Z -20", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[2] -= 20.0;
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })))
-            .child(button("nz_p", "Z +20", false).on_click(cx.listener(|t, _, _, cx| {
-                t.lookat_pos[2] += 20.0;
-                let r = t.trainer.set_camera_lookat(Some(t.lookat_pos));
-                t.report(r);
-                cx.notify();
-            })));
-
-        panel("🎥 实时镜头与球场控制 (纯内存直改 CameraSystem + MatchData)")
-            .child(div().text_sm().text_color(rgb(TEXT)).child(info_line))
-            .child(trans_row)
-            .child(lookat_row)
-            .child(nudge_row)
     }
 
     fn render_browser_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -2529,11 +2411,6 @@ impl Render for TrainerApp {
                 t.tab = Tab::Match;
                 cx.notify();
             })))
-            .child(button("tab_cam", "🎥 镜头与球场", self.tab == Tab::Camera).on_click(cx.listener(|t, _, _, cx| {
-                t.tab = Tab::Camera;
-                t.refresh_match_status();
-                cx.notify();
-            })))
             .child(button("tab_db", "🔍 内存球员库", self.tab == Tab::Browser).on_click(cx.listener(|t, _, _, cx| {
                 t.tab = Tab::Browser;
                 cx.notify();
@@ -2553,7 +2430,6 @@ impl Render for TrainerApp {
 
         let body = match self.tab {
             Tab::Match => self.render_match_tab(cx),
-            Tab::Camera => self.render_camera_tab(cx),
             Tab::Browser => self.render_browser_tab(cx),
             Tab::Player => self.render_player_tab(cx),
             Tab::Career => self.render_career_tab(cx),

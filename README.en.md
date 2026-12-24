@@ -10,7 +10,7 @@
 
 Built from full static reverse engineering and live verification against **`FC27.exe` v27.0.9383086**. **100% standalone single-file executable with zero external dependencies** — no Live Editor, no Cheat Engine, no external config files, and no Lua scripts required. Everything runs directly via **pure Rust memory access + a built-in EA TDB database engine (including Huffman string decoding)** in milliseconds, with clean restore/undo support.
 
-## Features (6 Tabs)
+## Features (5 Tabs)
 
 ### 1. `⚽ Match Controls` (Real-Time In-Memory)
 - **Match Clock**: Freeze / unfreeze match time `[F1]` (`MatchClock::Update` single-byte patch), clock speed multiplier (`0.25x ~ 4.0x`), jump to any minute, trigger half end `[F4]`.
@@ -27,12 +27,7 @@ Built from full static reverse engineering and live verification against **`FC27
   - Goal score multiplier per team (`1x ~ 10x`)
   - Live CPU difficulty switch — Beginner to Legendary (`MatchData + 0xFF2C`)
 
-### 2. `🎥 Camera & Stadium` (Direct Memory)
-- Live telemetry for current camera name (`CameraSystem + 0xB0`), transition duration (`+0x68`), stadium ID (`MatchData + 0xFF04`), and half length (`+0xFF24`).
-- Adjust camera transition blend speed (`0.0s` instant cut to `5.0s` cinematic slow pan).
-- Director look-at override (`CameraSystem + 0x90 / +0xA0`): pitch overview / penalty boxes / touchline presets, live `X / Height / Z` nudging, and one-click reset to ball tracking.
-
-### 3. `🔍 In-Memory Player Database & Batch Transfer` (Built-In TDB Engine)
+### 2. `🔍 In-Memory Player Database & Batch Transfer` (Built-In TDB Engine)
 - Resolves `FifaDatabase` directly through EA's `ServiceLocator` hash table and decodes compressed names with a built-in byte-level **Huffman decoder**, loading **22,000+ live players**, **780+ clubs**, and **430+ Free Agents / Icons** in ~220 ms (with automatic club vs. national/special team link disambiguation).
 - Multi-term fuzzy search by **player name, club name, or Player ID**, plus one-click filters for **Career Squad Only** and **Free Agents Only**.
 - **🚚 Batch Player Transfer (Direct TDB RAM Write)**:
@@ -42,7 +37,7 @@ Built from full static reverse engineering and live verification against **`FC27
   - Includes **↩ one-click lossless undo** for the last batch transfer.
 - Per-row quick actions: **Edit**, **⬆ Roles to ++** (upgrade FC IQ `Role+` to `Role++`), and **⚡ 99 OVR + 5★/5★**.
 
-### 4. `👤 Player Editor` (Direct TDB RAM Write + Persistent Snapshots & Restore)
+### 3. `👤 Player Editor` (Direct TDB RAM Write + Persistent Snapshots & Restore)
 - All 41 authentic FC 27 PlayStyles & PlayStyle+ (bit-exact split across `trait1/trait2` and `icontrait1/icontrait2`, append or overwrite mode).
 - Usable positions `preferredposition1~7` (append to free slots or overwrite).
 - **FC IQ Role Proficiency Upgrade**: one-click upgrade of all `Role+` entries in `role1..9` to `Role++`.
@@ -50,7 +45,7 @@ Built from full static reverse engineering and live verification against **`FC27
 - Permanent **5★ Skill Moves + 5★ Weak Foot**, 99 Potential, 99 Overall, **all 34 individual attributes to 99**, and Rejuvenate (`-5` years).
 - **Cross-Restart Persistence & Factory Restore**: saves pre-edit factory snapshots to `fc27_player_edits.toml` alongside the exe, supports auto-reapply on restart, and restores individual or all edited players back to original factory values anytime.
 
-### 5. `🏆 Career Mode` (Squad / Youth / Club Batch RAM Write + Live Rule Hooks)
+### 4. `🏆 Career Mode` (Squad / Youth / Club Batch RAM Write + Live Rule Hooks)
 - Auto-detects your current Career Mode club (`cm_teamsheets`) and youth academy roster (`career_youthplayers`).
 - **One-Click Squad & Club RAM Writes**:
   - Max squad Form (`5/5`) + max Morale + **max Match Experience (`Excellent`)** + full fitness / heal injuries / clear cards + live dynamic overall green-arrow recalculation.
@@ -61,7 +56,7 @@ Built from full static reverse engineering and live verification against **`FC27
   - **Unlimited Coach Slots (`99`)** & **5★ Coach Market**.
   - **Instant Full Scout Knowledge**: newly shortlisted or browsed players immediately show exact ratings and are ready for direct contract negotiation.
 
-### 6. `⌨ Hotkeys & Logs`
+### 5. `⌨ Hotkeys & Logs`
 - Global in-game hotkeys `F1`–`F6` with audio beep feedback (no Alt-Tab needed) and live activity log.
 
 ## Download & Run
