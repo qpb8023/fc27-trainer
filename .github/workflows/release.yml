@@ -29,27 +29,11 @@ jobs:
       - name: Package release assets
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "main") { $tag = "dev" }
-          $stage = "dist\fc27_trainer"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\fc27_trainer.exe" "$stage\fc27_trainer.exe"
-          Copy-Item "trainer.toml" "$stage\trainer.toml"
-          Copy-Item "README.md" "$stage\README.md"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "target\release\fc27_trainer.exe" "dist\fc27_trainer.exe" -Force
 
-          $zipPath = "dist\fc27_trainer-$tag-windows-x64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
-
-          Copy-Item "target\release\fc27_trainer.exe" "dist\fc27_trainer.exe"
-          Copy-Item "trainer.toml" "dist\trainer.toml"
-
-          $hashes = @()
-          foreach ($file in @($zipPath, "dist\fc27_trainer.exe", "dist\trainer.toml")) {
-            $h = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLower()
-            $name = Split-Path -Leaf $file
-            $hashes += "$h  $name"
-          }
-          $hashes | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8
+          $h = (Get-FileHash -Path "dist\fc27_trainer.exe" -Algorithm SHA256).Hash.ToLower()
+          "$h  fc27_trainer.exe" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding UTF8
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -57,7 +41,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/fc27_trainer-*-windows-x64.zip
             dist/fc27_trainer.exe
-            dist/trainer.toml
             dist/SHA256SUMS.txt

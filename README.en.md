@@ -8,20 +8,21 @@
 >
 > ⚠️ **Offline single-player modes only** (Kick Off / Manager Career / Player Career). Never use in Ultimate Team or any online mode.
 
-Built from full static reverse engineering and live verification against **`FC27.exe` v27.0.9383086**. **100% standalone with zero external dependencies** — no Live Editor, no Cheat Engine, and no external Lua scripts required. Everything runs directly via **pure Rust memory access + a built-in EA TDB database engine (including Huffman string decoding)** in milliseconds.
+Built from full static reverse engineering and live verification against **`FC27.exe` v27.0.9383086**. **100% standalone single-file executable with zero external dependencies** — no Live Editor, no Cheat Engine, no external config files, and no Lua scripts required. Everything runs directly via **pure Rust memory access + a built-in EA TDB database engine (including Huffman string decoding)** in milliseconds, with clean restore/undo support.
 
 ## Features (6 Tabs)
 
 ### 1. `⚽ Match Controls` (Real-Time In-Memory)
 - **Match Clock**: Freeze / unfreeze match time `[F1]` (`MatchClock::Update` single-byte patch), clock speed multiplier (`0.25x ~ 4.0x`), jump to any minute, trigger half end `[F4]`.
-- **Stamina & Fatigue**: Infinite stamina for your team `[F2]` (auto-detects human-controlled team), drain opponent stamina to zero `[F3]`, global fatigue multiplier (`0x ~ 3.0x`).
-- **Score / Rules / Live Boosts**: Live home/away score `±1`, no-rules mode (no fouls / offsides / bookings / injuries) `[F6]` with restore, 99 all attributes for your team `[F5]` with restore, 5★ skill moves for your team, in-match PlayStyles+ injection, global House Rules attribute delta.
+- **Stamina & Fatigue**: Infinite stamina for your team `[F2]` (auto-detects human-controlled side, or manually choose Home / Away / Both), drain opponent stamina to zero `[F3]` (with full athletic debuff and clean restore), global fatigue multiplier (`0x ~ 3.0x`).
+- **Substitutions & Bench**: **Unlimited in-match substitutions (unlimited subs & sub windows)** and **expand match bench size to 9** across all offline modes.
+- **Score / Rules / Live Boosts**: Live home/away score `±1`, no-rules mode (no fouls / offsides / bookings / injuries) `[F6]` with restore, 99 all attributes for your team `[F5]` with restore, 5★ skill moves for your team (synced with ANT animation blackboard), in-match PlayStyles+ injection, global House Rules attribute delta.
 - **Advanced & Fun Modifiers**:
   - Zero kick / pass error (`DebugFlags + 0x18`)
   - Force shot corner lock — left / right (`DebugFlags + 0xC40`)
   - Disable CPU goalkeeper rush (`DebugFlags + 0x563`)
   - Always show penalty kick aiming overlay (`DebugFlags + 0x566`)
-  - Disable goals per team (`MatchRules + 0x17E0 / +0x17E8`)
+  - Disable goals per team (`MatchRules + 0x17E0 / +0x17E8` + `CheckerGoalScored` hook)
   - Next-goal golden goal per team (`MatchRules + 0x16C8 / +0x16C9`)
   - Goal score multiplier per team (`1x ~ 10x`)
   - Live CPU difficulty switch — Beginner to Legendary (`MatchData + 0xFF2C`)
@@ -31,54 +32,65 @@ Built from full static reverse engineering and live verification against **`FC27
 - Adjust camera transition blend speed (`0.0s` instant cut to `5.0s` cinematic slow pan).
 - Director look-at override (`CameraSystem + 0x90 / +0xA0`): pitch overview / penalty boxes / touchline presets, live `X / Height / Z` nudging, and one-click reset to ball tracking.
 
-### 3. `🔍 In-Memory Player Database` (Built-In TDB Engine)
-- Resolves `FifaDatabase` directly through EA's `ServiceLocator` hash table and decodes compressed names with a built-in byte-level **Huffman decoder**, loading **22,000+ live players** (including localized team names and Icon/edited names) in ~275 ms.
-- Multi-term fuzzy search by **player name, club name, or Player ID**, plus a one-click filter for your active Career Mode squad.
-- One-click **99 OVR + 99 POT + 5★/5★** direct RAM write, or click **Edit** to load the player's existing positions and PlayStyles/PlayStyle+ into the editor.
+### 3. `🔍 In-Memory Player Database & Batch Transfer` (Built-In TDB Engine)
+- Resolves `FifaDatabase` directly through EA's `ServiceLocator` hash table and decodes compressed names with a built-in byte-level **Huffman decoder**, loading **22,000+ live players**, **780+ clubs**, and **430+ Free Agents / Icons** in ~220 ms (with automatic club vs. national/special team link disambiguation).
+- Multi-term fuzzy search by **player name, club name, or Player ID**, plus one-click filters for **Career Squad Only** and **Free Agents Only**.
+- **🚚 Batch Player Transfer (Direct TDB RAM Write)**:
+  - Multi-select players across different searches and filters (`☐ / ☑`, Select All Filtered).
+  - Transfer selected players in one click to **Your Career Club**, **Free Agents (Release)**, or **any searchable club**.
+  - Automatically assigns unique jersey numbers, safely syncs `cm_teamsheets` & `default_teamsheets` (auto-fills starting XI holes from bench), clears active `playerloans`, and safeguards contract expiry / retirement flags.
+  - Includes **↩ one-click lossless undo** for the last batch transfer.
+- Per-row quick actions: **Edit**, **⬆ Roles to ++** (upgrade FC IQ `Role+` to `Role++`), and **⚡ 99 OVR + 5★/5★**.
 
-### 4. `👤 Player Editor` (Direct TDB RAM Write + In-Match Injection)
+### 4. `👤 Player Editor` (Direct TDB RAM Write + Persistent Snapshots & Restore)
 - All 41 authentic FC 27 PlayStyles & PlayStyle+ (bit-exact split across `trait1/trait2` and `icontrait1/icontrait2`, append or overwrite mode).
 - Usable positions `preferredposition1~7` (append to free slots or overwrite).
-- **Player Form (`0..5`)** and **one-click heal injury / clear red & yellow cards** (direct write to `teamplayerlinks`).
+- **FC IQ Role Proficiency Upgrade**: one-click upgrade of all `Role+` entries in `role1..9` to `Role++`.
+- **Live Career Form / Morale / Match XP Sync**: writing Form (`0..5`) or Heal/Clear Cards updates live Career managers (Form, Morale, Match Active XP, Fitness, Suspensions) and triggers `DynamicOverallManager` to recalculate green arrows and attribute boosts immediately.
 - Permanent **5★ Skill Moves + 5★ Weak Foot**, 99 Potential, 99 Overall, **all 34 individual attributes to 99**, and Rejuvenate (`-5` years).
-- Writes directly to live game memory immediately, plus supports in-match injection for your active starting XI.
+- **Cross-Restart Persistence & Factory Restore**: saves pre-edit factory snapshots to `fc27_player_edits.toml` alongside the exe, supports auto-reapply on restart, and restores individual or all edited players back to original factory values anytime.
 
-### 5. `🏆 Career Mode` (Squad / Youth / Club Batch RAM Write)
-- Auto-detects your current Career Mode club from `cm_teamsheets` and your youth academy roster from `career_youthplayers`.
-- One-click squad max Form (`5/5`) + heal injuries + clear cards.
-- One-click squad anti-aging, 5★/5★, 99 Potential, 99 all 34 attributes, and batch PlayStyles+ assignment.
-- One-click youth academy 99 Potential (clears potential variance/swing) and maxed club worth / profitability / youth development ratings.
+### 5. `🏆 Career Mode` (Squad / Youth / Club Batch RAM Write + Live Rule Hooks)
+- Auto-detects your current Career Mode club (`cm_teamsheets`) and youth academy roster (`career_youthplayers`).
+- **One-Click Squad & Club RAM Writes**:
+  - Max squad Form (`5/5`) + max Morale + **max Match Experience (`Excellent`)** + full fitness / heal injuries / clear cards + live dynamic overall green-arrow recalculation.
+  - Squad anti-aging, 5★/5★, **FC IQ Roles `+` → `++`**, 99 Potential, 99 all 34 attributes, batch PlayStyles+, Youth Academy 99 Potential, and maxed club worth / profitability / youth development ratings.
+- **Real-Time Career Rule Hooks (no save reload required, toggle off to restore)**:
+  - **Unlock Transfers & Max Player Interest**: bypasses refusal, league-tier rejection, strict transfers, one-club player, rival, core player, and blocked talks, while forcing player interest to **Very High** for the user's club only.
+  - **Expand Squad Size Cap (`52 → 200`)** with bounds protection for the 52-player sorted cache.
+  - **Unlimited Coach Slots (`99`)** & **5★ Coach Market**.
+  - **Instant Full Scout Knowledge**: newly shortlisted or browsed players immediately show exact ratings and are ready for direct contract negotiation.
 
 ### 6. `⌨ Hotkeys & Logs`
 - Global in-game hotkeys `F1`–`F6` with audio beep feedback (no Alt-Tab needed) and live activity log.
 
 ## Download & Run
 
-### Option 1: Prebuilt Windows Binary (Recommended)
-Download the latest `fc27_trainer-v*-windows-x64.zip` (includes `fc27_trainer.exe` and `trainer.toml`) from [GitHub Releases](https://github.com/qpb8023/fc27-trainer/releases), extract it, and run `fc27_trainer.exe`.
+### Option 1: Direct Single-File Download (Recommended)
+Download the latest single-file **`fc27_trainer.exe`** directly from [GitHub Releases](https://github.com/qpb8023/fc27-trainer/releases) and double-click to run — no extraction and no external config files needed.
+
+> 💡 Default offsets and AOB signatures are embedded inside `fc27_trainer.exe`. Placing an external `trainer.toml` next to the exe is completely optional and only needed if you ever want to override offsets manually after a future game patch.
 
 ### Option 2: Build from Source
 
 ```powershell
-# Build release binary
+# Build standalone single-file release binary
 cargo build --release
-Copy-Item -Force trainer.toml target\release\trainer.toml
 
 # Launch GPUI trainer
-cd target\release
-.\fc27_trainer.exe
+.\target\release\fc27_trainer.exe
 
 # CLI diagnostics (verify timer AOB / g_Gameplay / live TDB player catalog)
-.\fc27_trainer.exe --diag
+.\target\release\fc27_trainer.exe --diag
 ```
 
-### Publishing a New Release (Automated CI)
+### Publishing a New Release (Automated Single-File CI)
 
-Push a semantic version tag (e.g. `v0.3.1`) to trigger GitHub Actions to build, package, and publish the Windows release automatically:
+Push a semantic version tag (e.g. `v0.3.24`) to trigger GitHub Actions to build and publish `fc27_trainer.exe` and `SHA256SUMS.txt` automatically:
 
 ```powershell
-git tag v0.3.1
-git push origin v0.3.1
+git tag v0.3.24
+git push origin v0.3.24
 ```
 
 ## Credits
