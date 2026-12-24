@@ -103,6 +103,7 @@ pub struct Trainer {
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     unlimited_subs_flag: Arc<AtomicBool>,
+    mad_dog_flag: Arc<AtomicBool>,
     team_mode: Arc<Mutex<String>>,
     worker_stop: Arc<AtomicBool>,
     worker_thread: Option<JoinHandle<()>>,
@@ -160,6 +161,7 @@ impl Trainer {
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
+            mad_dog_flag: Arc::new(AtomicBool::new(false)),
             team_mode: Arc::new(Mutex::new(mode)),
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_thread: None,
@@ -359,6 +361,7 @@ impl Trainer {
         self.our_stamina_flag.store(false, Ordering::Relaxed);
         self.opp_drain_flag.store(false, Ordering::Relaxed);
         self.unlimited_subs_flag.store(false, Ordering::Relaxed);
+        self.mad_dog_flag.store(false, Ordering::Relaxed);
         self.stop_worker();
         self.proc = None;
         self.gameplay_ptr_addr = 0;
@@ -423,6 +426,7 @@ impl Trainer {
         let our_flag = self.our_stamina_flag.clone();
         let opp_flag = self.opp_drain_flag.clone();
         let subs_flag = self.unlimited_subs_flag.clone();
+        let press_flag = self.mad_dog_flag.clone();
         let opp_bk = self.opp_athletic_backup.clone();
         let sub_bk = self.sub_backup.clone();
         let stop = self.worker_stop.clone();
@@ -432,6 +436,7 @@ impl Trainer {
                 let our = our_flag.load(Ordering::Relaxed);
                 let opp = opp_flag.load(Ordering::Relaxed);
                 let unlim = subs_flag.load(Ordering::Relaxed);
+                let mad_dog = press_flag.load(Ordering::Relaxed);
                 if our || opp {
                     let m = mode.lock().clone();
                     let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp, &opp_bk);
@@ -439,6 +444,10 @@ impl Trainer {
                 if unlim {
                     let m = mode.lock().clone();
                     let _ = apply_unlimited_subs_tick(&p, gp_addr, &scfg, &m, &sub_bk);
+                }
+                if mad_dog {
+                    let m = mode.lock().clone();
+                    let _ = apply_mad_dog_press_tick(&p, gp_addr, &scfg, &m);
                 }
                 std::thread::sleep(Duration::from_millis(scfg.interval_ms));
             }
@@ -1983,18 +1992,27 @@ impl Trainer {
     pub fn set_mad_dog_press(&mut self, on: bool) -> Result<String> {
         let p = self.proc()?;
         if !on {
+            self.mad_dog_flag.store(false, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
             let n = self.mad_dog_backup.len();
             for (addr, orig) in self.mad_dog_backup.drain(..).rev() {
                 let _ = p.write_bytes(addr, &orig);
             }
+            if let Ok(dbg) = get_debug_flags(&p, self.gameplay_ptr_addr) {
+                let _ = p.write::<u8>(dbg + 0xE80, 0);
+            }
+            let mode = self.team_mode.lock().clone();
+            let _ = clear_mad_dog_team_press(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &mode);
             self.mad_dog_press_enabled = false;
             return Ok(if n > 0 {
-                format!("已关闭疯狗逼抢模式，已还原全部 {n} 项原始逼抢/协防/抢断参数")
+                format!("已关闭疯狗逼抢模式，已还原全部 {n} 项原始逼抢/协防/抢断参数并关闭常驻全队逼抢")
             } else {
                 "疯狗逼抢模式已关闭".into()
             });
         }
         if self.mad_dog_press_enabled {
+            self.mad_dog_flag.store(true, Ordering::Relaxed);
+            let _ = self.ensure_worker();
             return Ok("疯狗逼抢模式已处于开启状态".into());
         }
 
@@ -2065,6 +2083,11 @@ impl Trainer {
 
         // 1. gp_positioning (p2 + 0x038)
         if let Some(pos_grp) = pt.deref_tagged(p2, 0x038) {
+            // 1a-0. gp_positioning_defending_attributes (+0x0A0): TeamPressTightnessMapping (+0x170) 全距拉满 1.0
+            if let Some(def_attr) = pt.deref_tagged(pos_grp, 0x0A0) {
+                pt.curve_y(def_attr, 0x170, |_| 1.0);
+            }
+
             // 1a. gp_positioning_defense_general (+0x0A8): TeamPress 全队逼抢无冷却 + 永不耗尽 + 零延迟 + 双人包夹
             if let Some(def_gen) = pt.deref_tagged(pos_grp, 0x0A8) {
                 pt.u8(def_gen + 0x0BD, 0); // teamPressDisactivateAfterPossessionGain = false
@@ -2116,19 +2139,23 @@ impl Trainer {
             }
         }
 
-        // 3. 若当前正在比赛中，同步打开 DebugFlags+0xE80 (lxSetAiAllowAutoTackleOverride)
-        if let Ok(dbg) = get_debug_flags(&p, self.gameplay_ptr_addr) {
-            pt.u8(dbg + 0xE80, 1);
-        }
-
         if pt.backup.is_empty() {
             bail!("未能定位到逼抢调优参数内存块");
         }
         let n = pt.backup.len();
         self.mad_dog_backup = pt.backup;
         self.mad_dog_press_enabled = true;
+        self.mad_dog_flag.store(true, Ordering::Relaxed);
+        let _ = self.ensure_worker();
+        let mode = self.team_mode.lock().clone();
+        let live_now = apply_mad_dog_press_tick(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &mode).is_ok();
+        let live_note = if live_now {
+            "当前比赛已立刻强制锁定我方全队逼抢激活 + AI 自动上抢！"
+        } else {
+            "进比赛后将自动锁定我方全队逼抢激活 + AI 自动上抢！"
+        };
         Ok(format!(
-            "🐕 疯狗逼抢模式已开启（已注入 {n} 项底层参数）！比赛内按十字键 ↓ ← 开启全队逼抢（现已永久生效无冷却/0延迟/半场双人包夹），按住或双击 RB(R1) 全速无限协防围抢，AI 队友主动上抢出脚！建议配合「我方无限体力[F2]」使用"
+            "🐕 疯狗逼抢模式已开启（{n} 项底层参数已注入，{live_note}免按十字键，仅强化我方全队逼抢/RB协防全速贴身，建议配合「我方无限体力[F2]」）"
         ))
     }
 
@@ -2392,6 +2419,81 @@ fn restore_sub_backup(p: &GameProcess, sub_bk_arc: &Arc<Mutex<HashMap<usize, [i3
             let _ = p.write::<i32>(tb + off, orig[i]);
         }
     }
+}
+
+/// 50ms 后台同步：在比赛中持续强制激活我方 TeamTactics.TeamPress (+0x7A0=1, +0x79C=1.0, +0x798>=0)
+/// 与 DebugFlags+0xE80=1 (lxSetAiAllowAutoTackleOverride)，换场/重开球依然自动生效且不强化对手
+fn apply_mad_dog_press_tick(p: &GameProcess, mg_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<()> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    if let Ok(dbg) = get_debug_flags(p, mg_ptr_addr) {
+        let _ = p.write::<u8>(dbg + 0xE80, 1);
+    }
+    let tm = p.read::<u64>(mg + 0xA10)?;
+    if !is_valid_ptr(tm) {
+        bail!("TeamManager 为空");
+    }
+    let teams_arr = p.read::<u64>(tm as usize + 0x38)?;
+    if !is_valid_ptr(teams_arr) {
+        bail!("teams_arr 为空");
+    }
+    let our_teams = match get_player_manager(p, mg) {
+        Ok(pm) => detect_target_teams(p, mg, pm, cfg, mode),
+        Err(_) => Vec::new(),
+    };
+    for side in our_teams {
+        if side > 1 {
+            continue;
+        }
+        let Ok(team) = p.read::<u64>(teams_arr as usize + side as usize * 8) else { continue };
+        if !is_valid_ptr(team) {
+            continue;
+        }
+        let Ok(tt) = p.read::<u64>(team as usize + 0x17B0) else { continue };
+        if !is_valid_ptr(tt) {
+            continue;
+        }
+        if p.read::<i32>(tt as usize + 0x500).unwrap_or(-1) != side as i32 {
+            continue;
+        }
+        if p.read::<i32>(tt as usize + 0x798).unwrap_or(-1) < 0 {
+            let _ = p.write::<i32>(tt as usize + 0x798, 0);
+        }
+        let _ = p.write::<f32>(tt as usize + 0x79C, 1.0);
+        let _ = p.write::<i32>(tt as usize + 0x7A0, 1);
+    }
+    Ok(())
+}
+
+fn clear_mad_dog_team_press(p: &GameProcess, mg_ptr_addr: usize, cfg: &StaminaCfg, mode: &str) -> Result<()> {
+    let mg = get_match_gameplay(p, mg_ptr_addr)?;
+    let tm = p.read::<u64>(mg + 0xA10)?;
+    if !is_valid_ptr(tm) {
+        return Ok(());
+    }
+    let teams_arr = p.read::<u64>(tm as usize + 0x38)?;
+    if !is_valid_ptr(teams_arr) {
+        return Ok(());
+    }
+    let our_teams = match get_player_manager(p, mg) {
+        Ok(pm) => detect_target_teams(p, mg, pm, cfg, mode),
+        Err(_) => vec![0, 1],
+    };
+    for side in our_teams {
+        if side > 1 {
+            continue;
+        }
+        let Ok(team) = p.read::<u64>(teams_arr as usize + side as usize * 8) else { continue };
+        if !is_valid_ptr(team) {
+            continue;
+        }
+        let Ok(tt) = p.read::<u64>(team as usize + 0x17B0) else { continue };
+        if !is_valid_ptr(tt) || p.read::<i32>(tt as usize + 0x500).unwrap_or(-1) != side as i32 {
+            continue;
+        }
+        let _ = p.write::<i32>(tt as usize + 0x7A0, 0);
+        let _ = p.write::<i32>(tt as usize + 0x798, -1);
+    }
+    Ok(())
 }
 
 // ============================================================
