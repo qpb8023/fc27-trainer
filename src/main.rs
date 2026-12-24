@@ -1697,7 +1697,7 @@ impl TrainerApp {
                 xfer_card = xfer_card.child(chips);
             } else {
                 xfer_card = xfer_card.child(div().text_xs().text_color(rgb(DIM)).child(
-                    "说明：支持跨搜索累加勾选多名球员（例如先点「只看自由球员」勾选传奇，再一键批量转入我方生涯球队）；自动避开国家队链接、分配不重复球衣号、同步排兵布阵表与清理租借、并防止合同立即到期。",
+                    "说明：支持跨搜索累加勾选多名球员；自动避开国家队链接、分配不重复球衣号、同步 cm_teamsheets/teamsheets/default_teamsheets 三张阵型表与清理租借、并防止合同立即到期（生涯保存存档即持久化，主菜单需点「保存阵容」写入阵容文件）。",
                 ));
             }
         }

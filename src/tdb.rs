@@ -1168,6 +1168,7 @@ struct TransferBatchUndo {
     link_rows: Vec<(usize, Vec<u8>)>,
     player_rows: Vec<(usize, Vec<u8>)>,
     cm_sheet_rows: Vec<(usize, Vec<u8>)>,
+    sheet_rows: Vec<(usize, Vec<u8>)>,
     def_sheet_rows: Vec<(usize, Vec<u8>)>,
     loan_rows: Vec<(usize, Vec<u8>)>,
     player_meta: Vec<(usize, i32, String)>, // (catalog_idx, old_team_id, old_team_name)
@@ -1182,6 +1183,7 @@ pub struct PlayerCatalog {
     pub teams_table: Option<TdbTable>,
     pub youth_table: Option<TdbTable>,
     pub cm_teamsheets_table: Option<TdbTable>,
+    pub teamsheets_table: Option<TdbTable>,
     pub default_teamsheets_table: Option<TdbTable>,
     pub loans_table: Option<TdbTable>,
     pub players: Vec<TdbPlayer>,
@@ -1313,8 +1315,9 @@ impl PlayerCatalog {
             }
         }
 
-        // 2b. 自动从 cm_teamsheets 识别当前生涯模式我方球队 ID
+        // 2b. 自动从 cm_teamsheets 识别当前生涯模式我方球队 ID，并同时打开三张排兵布阵表
         let cm_teamsheets_table = client.open_table(p, "cm_teamsheets").ok();
+        let teamsheets_table = client.open_table(p, "teamsheets").ok();
         let default_teamsheets_table = client.open_table(p, "default_teamsheets").ok();
         let loans_table = client.open_table(p, "playerloans").ok();
         let mut career_team: Option<(i32, String)> = None;
@@ -1590,6 +1593,7 @@ impl PlayerCatalog {
             teams_table,
             youth_table,
             cm_teamsheets_table,
+            teamsheets_table,
             default_teamsheets_table,
             loans_table,
             players,
@@ -2294,7 +2298,7 @@ impl PlayerCatalog {
         Ok(summary.join(" | "))
     }
 
-    /// TDB 内存批量球员转会 (同步更新 teamplayerlinks + cm_teamsheets + default_teamsheets + playerloans + 合同防到期保护，支持一键无损撤销)
+    /// TDB 内存批量球员转会 (同步更新 teamplayerlinks + cm_teamsheets / teamsheets / default_teamsheets 三张排兵布阵表 + playerloans + 合同防到期保护，支持一键无损撤销)
     pub fn batch_transfer_players(
         &mut self,
         p: &GameProcess,
@@ -2342,7 +2346,7 @@ impl PlayerCatalog {
             }
         }
 
-        // 建立 cm_teamsheets / default_teamsheets 的 teamid -> rows 索引
+        // 建立 cm_teamsheets / teamsheets / default_teamsheets 三张阵型表的 teamid -> rows 索引
         let build_sheet_index = |tbl: Option<&TdbTable>| -> HashMap<i32, Vec<usize>> {
             let mut map: HashMap<i32, Vec<usize>> = HashMap::new();
             if let Some(t) = tbl {
@@ -2358,6 +2362,7 @@ impl PlayerCatalog {
             map
         };
         let cm_sheet_map = build_sheet_index(self.cm_teamsheets_table.as_ref());
+        let custom_sheet_map = build_sheet_index(self.teamsheets_table.as_ref());
         let def_sheet_map = build_sheet_index(self.default_teamsheets_table.as_ref());
 
         // 建立 playerloans 的 playerid -> rows 索引
@@ -2377,6 +2382,7 @@ impl PlayerCatalog {
         let mut snap_links: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut snap_players: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut snap_cm_sheets: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut snap_sheets: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut snap_def_sheets: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut snap_loans: HashMap<usize, Vec<u8>> = HashMap::new();
 
@@ -2562,7 +2568,7 @@ impl PlayerCatalog {
                 }
             }
 
-            // 4. 同步更新 cm_teamsheets 与 default_teamsheets
+            // 4. 同步更新 cm_teamsheets、teamsheets 与 default_teamsheets 三张排兵布阵表
             let pid_i32 = pid as i32;
             if let Some(cm) = self.cm_teamsheets_table.as_ref() {
                 if let Some(old_rows) = cm_sheet_map.get(&old_tid) {
@@ -2576,6 +2582,20 @@ impl PlayerCatalog {
                             if !add_to_sheet(cm, r, pid_i32, &mut snap_cm_sheets) {
                                 cm_full += 1;
                             }
+                        }
+                    }
+                }
+            }
+            if let Some(ts) = self.teamsheets_table.as_ref() {
+                if let Some(old_rows) = custom_sheet_map.get(&old_tid) {
+                    for &r in old_rows {
+                        remove_from_sheet(ts, r, pid_i32, &mut snap_sheets);
+                    }
+                }
+                if !is_to_fa {
+                    if let Some(new_rows) = custom_sheet_map.get(&target_team_id) {
+                        for &r in new_rows {
+                            let _ = add_to_sheet(ts, r, pid_i32, &mut snap_sheets);
                         }
                     }
                 }
@@ -2635,6 +2655,7 @@ impl PlayerCatalog {
             link_rows: snap_links.into_iter().collect(),
             player_rows: snap_players.into_iter().collect(),
             cm_sheet_rows: snap_cm_sheets.into_iter().collect(),
+            sheet_rows: snap_sheets.into_iter().collect(),
             def_sheet_rows: snap_def_sheets.into_iter().collect(),
             loan_rows: snap_loans.into_iter().collect(),
             player_meta,
@@ -2687,6 +2708,7 @@ impl PlayerCatalog {
         restore_rows(self.links_table.as_ref(), &undo.link_rows);
         restore_rows(Some(&self.players_table), &undo.player_rows);
         restore_rows(self.cm_teamsheets_table.as_ref(), &undo.cm_sheet_rows);
+        restore_rows(self.teamsheets_table.as_ref(), &undo.sheet_rows);
         restore_rows(self.default_teamsheets_table.as_ref(), &undo.def_sheet_rows);
         restore_rows(self.loans_table.as_ref(), &undo.loan_rows);
 
