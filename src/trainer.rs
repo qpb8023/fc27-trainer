@@ -100,10 +100,13 @@ pub struct Trainer {
     coach_5star_state: Option<TransferUnlockState>,
     // 生涯模式转会名单 / 全球员瞬间探查完毕 Hook
     instant_scout_state: Option<TransferUnlockState>,
+    // 局内黑哨特权 Hook (我方犯规不吃牌 / 我方犯规不吹哨 / 对面禁区内一碰就点球)
+    black_whistle_state: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
     opp_drain_flag: Arc<AtomicBool>,
     unlimited_subs_flag: Arc<AtomicBool>,
     mad_dog_flag: Arc<AtomicBool>,
+    black_whistle_flag: Arc<AtomicBool>,
     team_mode: Arc<Mutex<String>>,
     worker_stop: Arc<AtomicBool>,
     worker_thread: Option<JoinHandle<()>>,
@@ -125,6 +128,9 @@ pub struct Trainer {
     mad_dog_backup: Vec<(usize, Vec<u8>)>,
     // Cat 1 进阶玩法状态追踪
     pub mad_dog_press_enabled: bool,
+    pub bw_no_cards: bool,
+    pub bw_no_fouls: bool,
+    pub bw_opp_box_pk: bool,
     pub bench_9_enabled: bool,
     pub unlock_transfers_enabled: bool,
     pub squad_cap_expanded: bool,
@@ -158,10 +164,12 @@ impl Trainer {
             coach_slots_state: None,
             coach_5star_state: None,
             instant_scout_state: None,
+            black_whistle_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
             unlimited_subs_flag: Arc::new(AtomicBool::new(false)),
             mad_dog_flag: Arc::new(AtomicBool::new(false)),
+            black_whistle_flag: Arc::new(AtomicBool::new(false)),
             team_mode: Arc::new(Mutex::new(mode)),
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_thread: None,
@@ -174,6 +182,9 @@ impl Trainer {
             playstyle_backup: HashMap::new(),
             mad_dog_backup: Vec::new(),
             mad_dog_press_enabled: false,
+            bw_no_cards: false,
+            bw_no_fouls: false,
+            bw_opp_box_pk: false,
             bench_9_enabled: false,
             unlock_transfers_enabled: false,
             squad_cap_expanded: false,
@@ -323,6 +334,31 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook
+        let bw_eval_addr = p.module_base + BW_EVAL_RVA;
+        let bw_cave = p.module_base + BLACK_WHISTLE_CAVE_RVA;
+        let mut cur_bw = [0u8; 5];
+        if p.read_bytes(bw_eval_addr, &mut cur_bw).is_ok() && cur_bw[0] == 0xE9 {
+            let rel = i32::from_le_bytes(cur_bw[1..5].try_into().unwrap());
+            let dest = (bw_eval_addr as i64 + 5 + rel as i64) as usize;
+            if dest >= bw_cave && dest < bw_cave + 0x300 {
+                self.black_whistle_state = Some(TransferUnlockState {
+                    cave_addr: bw_cave,
+                    patches: vec![
+                        (bw_eval_addr, BW_EVAL_ORIG.to_vec()),
+                        (p.module_base + BW_CARD_RVA, BW_CARD_ORIG.to_vec()),
+                        (p.module_base + BW_FIN_RVA, BW_FIN_ORIG.to_vec()),
+                        (p.module_base + BW_FOUL_RVA, BW_FOUL_ORIG.to_vec()),
+                    ],
+                });
+                self.bw_no_cards = p.read::<u32>(bw_cave + 0x04).unwrap_or(0) != 0;
+                self.bw_no_fouls = p.read::<u32>(bw_cave + 0x08).unwrap_or(0) != 0;
+                self.bw_opp_box_pk = p.read::<u32>(bw_cave + 0x0C).unwrap_or(0) != 0;
+                if self.bw_no_cards || self.bw_no_fouls || self.bw_opp_box_pk {
+                    self.black_whistle_flag.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         let msg = format!(
             "已连接 {} (PID {}), 基址 {:#X}, g_Gameplay=+{:#X}{}",
             self.cfg.process_name,
@@ -349,6 +385,7 @@ impl Trainer {
         let _ = self.set_golden_goal(false, false);
         let _ = self.set_goal_value(1, 1);
         let _ = self.set_mad_dog_press(false);
+        let _ = self.disable_all_black_whistle();
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_unlock_transfers(false);
@@ -362,6 +399,7 @@ impl Trainer {
         self.opp_drain_flag.store(false, Ordering::Relaxed);
         self.unlimited_subs_flag.store(false, Ordering::Relaxed);
         self.mad_dog_flag.store(false, Ordering::Relaxed);
+        self.black_whistle_flag.store(false, Ordering::Relaxed);
         self.stop_worker();
         self.proc = None;
         self.gameplay_ptr_addr = 0;
@@ -375,6 +413,7 @@ impl Trainer {
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
         let _ = self.set_mad_dog_press(false);
+        let _ = self.disable_all_black_whistle();
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_fatigue_multiplier(1.0);
@@ -435,6 +474,8 @@ impl Trainer {
         let opp_flag = self.opp_drain_flag.clone();
         let subs_flag = self.unlimited_subs_flag.clone();
         let press_flag = self.mad_dog_flag.clone();
+        let bw_flag = self.black_whistle_flag.clone();
+        let bw_cave = p.module_base + BLACK_WHISTLE_CAVE_RVA;
         let opp_bk = self.opp_athletic_backup.clone();
         let sub_bk = self.sub_backup.clone();
         let stop = self.worker_stop.clone();
@@ -445,6 +486,7 @@ impl Trainer {
                 let opp = opp_flag.load(Ordering::Relaxed);
                 let unlim = subs_flag.load(Ordering::Relaxed);
                 let mad_dog = press_flag.load(Ordering::Relaxed);
+                let bw = bw_flag.load(Ordering::Relaxed);
                 if our || opp {
                     let m = mode.lock().clone();
                     let _ = apply_stamina_tick(&p, gp_addr, &scfg, &m, our, opp, &opp_bk);
@@ -456,6 +498,10 @@ impl Trainer {
                 if mad_dog {
                     let m = mode.lock().clone();
                     let _ = apply_mad_dog_press_tick(&p, gp_addr, &scfg, &m);
+                }
+                if bw {
+                    let m = mode.lock().clone();
+                    let _ = apply_black_whistle_sync_tick(&p, gp_addr, &scfg, &m, bw_cave);
                 }
                 std::thread::sleep(Duration::from_millis(scfg.interval_ms));
             }
@@ -2168,6 +2214,393 @@ impl Trainer {
     }
 
     // ============================================================
+    // 20b. 单边黑哨引擎 (CheckerFoul + FoulJudge + FoulFinalize + FoulEval)
+    //      1) 我方犯规不吃牌 (零黄牌/零两黄/零直红，对手照常吃牌)
+    //      2) 我方犯规彻底不吹哨 (单边免吹，不给任意球/点球/牌，对手照常吹)
+    //      3) 对面禁区内一碰就点球 (仅对手在对方禁区发生身体接触时强制过判罚阈值)
+    // ============================================================
+    fn ensure_black_whistle_hooks(&mut self) -> Result<usize> {
+        let p = self.proc()?;
+        let base = p.module_base;
+        let cave = base + BLACK_WHISTLE_CAVE_RVA;
+        if self.black_whistle_state.is_some() {
+            return Ok(cave);
+        }
+
+        let eval_addr = base + BW_EVAL_RVA;
+        let card_addr = base + BW_CARD_RVA;
+        let fin_addr = base + BW_FIN_RVA;
+        let foul_addr = base + BW_FOUL_RVA;
+
+        // 校验目标字节防止版本错位
+        let mut chk = [0u8; 11];
+        p.read_bytes(eval_addr, &mut chk[..8])?;
+        if chk[..8] != BW_EVAL_ORIG && chk[0] != 0xE9 {
+            bail!("CheckerFoul::Eval 特征字节不匹配，已安全取消安装黑哨 Hook");
+        }
+        p.read_bytes(card_addr, &mut chk[..7])?;
+        if chk[..7] != BW_CARD_ORIG && chk[0] != 0xE9 {
+            bail!("FoulJudge 发牌判定特征字节不匹配，已安全取消");
+        }
+        p.read_bytes(fin_addr, &mut chk[..5])?;
+        if chk[..5] != BW_FIN_ORIG && chk[0] != 0xE8 {
+            bail!("FoulFinalize 调用点特征字节不匹配，已安全取消");
+        }
+        p.read_bytes(foul_addr, &mut chk[..11])?;
+        if chk[..11] != BW_FOUL_ORIG && chk[0] != 0xE9 {
+            bail!("FoulEval 判罚阈值特征字节不匹配，已安全取消");
+        }
+
+        // 构造共享控制块 (+0x00 our_side, +0x04 no_cards, +0x08 no_fouls, +0x0C opp_box_pk, +0x10 2.5f)
+        // 与 4 个精准无栈漂移 x64 跳板
+        let our_side_addr = cave;
+        let no_cards_addr = cave + 0x04;
+        let no_fouls_addr = cave + 0x08;
+        let opp_pk_addr = cave + 0x0C;
+        let boost_addr = cave + 0x10;
+
+        struct BwAsm {
+            base: usize,
+            buf: Vec<u8>,
+            labels: HashMap<&'static str, usize>,
+            fixups: Vec<(usize, Result<usize, &'static str>, usize)>,
+        }
+        impl BwAsm {
+            fn new(base: usize) -> Self {
+                let mut buf = vec![0u8; 0x20];
+                buf[0x10..0x14].copy_from_slice(&2.5f32.to_le_bytes());
+                Self { base, buf, labels: HashMap::new(), fixups: Vec::new() }
+            }
+            fn label(&mut self, name: &'static str) -> usize {
+                let a = self.base + self.buf.len();
+                self.labels.insert(name, a);
+                a
+            }
+            fn emit(&mut self, bytes: &[u8]) {
+                self.buf.extend_from_slice(bytes);
+            }
+            fn rel_abs(&mut self, target: usize, trail: usize) {
+                let pos = self.buf.len();
+                self.buf.extend_from_slice(&[0; 4]);
+                self.fixups.push((pos, Ok(target), trail));
+            }
+            fn rel_lbl(&mut self, name: &'static str) {
+                let pos = self.buf.len();
+                self.buf.extend_from_slice(&[0; 4]);
+                self.fixups.push((pos, Err(name), 0));
+            }
+            fn finish(mut self) -> Result<Vec<u8>> {
+                for (pos, tgt, trail) in self.fixups {
+                    let dst = match tgt {
+                        Ok(a) => a,
+                        Err(name) => *self.labels.get(name).ok_or_else(|| anyhow!("missing label {name}"))?,
+                    };
+                    let next_ip = self.base + pos + 4 + trail;
+                    let disp = i32::try_from(dst as i64 - next_ip as i64)
+                        .map_err(|_| anyhow!("黑哨跳板相对偏移越界"))?;
+                    self.buf[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
+                }
+                Ok(self.buf)
+            }
+        }
+
+        let mut a = BwAsm::new(cave);
+
+        // --- HOOK A (patches 0x1AB2E82: test al, al; je 0x1AB2FC1) ---
+        let hook_a = a.label("HOOK_A");
+        a.emit(&[0x84, 0xC0]); // test al, al
+        a.emit(&[0x0F, 0x84]);
+        a.rel_abs(base + 0x1AB_2FC1, 0);
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(no_fouls_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("A_CARDS");
+        a.emit(&[0x8B, 0x83, 0x58, 0x02, 0x00, 0x00]); // mov eax, [rbx+0x258] (fouler_team_side)
+        a.emit(&[0x3B, 0x05]);
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_abs(base + 0x1AB_2FC1, 0); // OUR foul -> suppress completely!
+        a.label("A_CARDS");
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(no_cards_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("A_PASS");
+        a.emit(&[0x8B, 0x83, 0x58, 0x02, 0x00, 0x00]);
+        a.emit(&[0x3B, 0x05]);
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x0F, 0x85]);
+        a.rel_lbl("A_PASS");
+        a.emit(&[0x83, 0xBB, 0xA4, 0x02, 0x00, 0x00, 0x01]); // cmp dword [rbx+0x2A4], 1
+        a.emit(&[0x0F, 0x8E]);
+        a.rel_lbl("A_PASS");
+        a.emit(&[0xC7, 0x83, 0xA4, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]); // BookingType = 1 (NoBooking)
+        a.label("A_PASS");
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x1AB_2E8A, 0);
+
+        // --- HOOK B (patches 0x6A309B4: cmp byte [rsi+0x18A], 0) ---
+        let hook_b = a.label("HOOK_B");
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(no_cards_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("B_ORIG");
+        a.emit(&[0x3B, 0x1D]); // cmp ebx, [OUR_SIDE]
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x0F, 0x85]);
+        a.rel_lbl("B_ORIG");
+        a.emit(&[0x83, 0xF8, 0x01]); // cmp eax, 1
+        a.emit(&[0x0F, 0x8E]);
+        a.rel_lbl("B_ORIG");
+        a.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (NoBooking)
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x6A3_09DA, 0);
+        a.label("B_ORIG");
+        a.emit(&BW_CARD_ORIG);
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x6A3_09BB, 0);
+
+        // --- HOOK C (patches 0x1AB3428: call 0x6C37C34 -> call HOOK_C) ---
+        let hook_c = a.label("HOOK_C");
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(no_cards_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("C_TAIL");
+        a.emit(&[0x8B, 0x41, 0x18]); // mov eax, [rcx+0x18] (fouler_team_side)
+        a.emit(&[0x3B, 0x05]);
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x0F, 0x85]);
+        a.rel_lbl("C_TAIL");
+        a.emit(&[0x83, 0x79, 0x64, 0x01]); // cmp dword [rcx+0x64], 1
+        a.emit(&[0x7E, 0x07]); // jle +7
+        a.emit(&[0xC7, 0x41, 0x64, 0x01, 0x00, 0x00, 0x00]); // BookingType = 1
+        a.emit(&[0x48, 0x83, 0xCA, 0x08]); // or rdx, 8 (prevent DOGSO yellow upgrade)
+        a.label("C_TAIL");
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x6C3_7C34, 0);
+
+        // --- HOOK D (patches 0x6A2E25D: 11 bytes before vcomiss xmm0, [r13]) ---
+        let hook_d = a.label("HOOK_D");
+        a.emit(&[0x8B, 0x05]);
+        a.rel_abs(no_fouls_addr, 0);
+        a.emit(&[0x0B, 0x05]);
+        a.rel_abs(opp_pk_addr, 0);
+        a.emit(&[0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x4F, 0x28]); // mov rcx, [rdi+0x28]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x8B, 0xD6]); // mov edx, esi
+        a.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+        a.emit(&[0xE8]);
+        a.rel_abs(base + 0x137_0338, 0); // GetPlayerById
+        a.emit(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x80, 0xF0, 0x00, 0x00, 0x00]); // [rax+0xF0]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x80, 0x08, 0x18, 0x00, 0x00]); // [rax+0x1808]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x40, 0x78]); // [rax+0x78]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x00]); // [rax]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x8B, 0x90, 0x88, 0x04, 0x00, 0x00]); // mov edx, [rax+0x488] (fouler_team_side)
+        a.emit(&[0x83, 0xFA, 0x01]);
+        a.emit(&[0x0F, 0x87]);
+        a.rel_lbl("D_ORIG");
+        // Check 1: our_no_fouls -> OUR foul immediately returns 0 (NoFoul)
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(no_fouls_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_CHK_PK");
+        a.emit(&[0x3B, 0x15]);
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_abs(base + 0x6A2_E64F, 0);
+        // Check 2: opp_box_penalty -> OPP defender touches our attacker inside OPP penalty box
+        a.label("D_CHK_PK");
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(opp_pk_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x8B, 0x05]);
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x83, 0xF8, 0x01]);
+        a.emit(&[0x0F, 0x87]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x3B, 0xD0]); // cmp fouler_side, our_side
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG"); // ignore our own defense!
+        // Require raw contact_score ([r14]) > 0.0f so zero-contact dribbling never phantom-whistles
+        a.emit(&[0xC4, 0xC1, 0x7A, 0x10, 0x06]); // vmovss xmm0, [r14]
+        a.emit(&[0xC5, 0xF0, 0x57, 0xC9]); // vxorps xmm1, xmm1, xmm1
+        a.emit(&[0xC5, 0xF8, 0x2E, 0xC1]); // vucomiss xmm0, xmm1
+        a.emit(&[0x0F, 0x86]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x4F, 0x40]); // mov rcx, [rdi+0x40] (pitch)
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x4C, 0x8D, 0x87, 0xD0, 0x42, 0x03, 0x00]); // lea r8, [rdi+0x342D0] (contact pos)
+        a.emit(&[0x48, 0x83, 0xEC, 0x20]);
+        a.emit(&[0xE8]);
+        a.rel_abs(base + 0x248_2E88, 0); // IsPosInDefendingPenaltyBox
+        a.emit(&[0x48, 0x83, 0xC4, 0x20]);
+        a.emit(&[0x84, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0xC4, 0xC1, 0x7A, 0x10, 0x45, 0x00]); // vmovss xmm0, [r13+0] (foul threshold)
+        a.emit(&[0xC5, 0xFA, 0x58, 0x05]); // vaddss xmm0, xmm0, [BOOST_F32]
+        a.rel_abs(boost_addr, 0);
+        a.emit(&[0xC4, 0xC1, 0x7A, 0x11, 0x06]); // vmovss [r14], xmm0
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x6A2_E274, 0); // guaranteed foul -> PENALTY KICK!
+        a.label("D_ORIG");
+        a.emit(&[0x44, 0x38, 0x7D, 0x67]); // cmp byte [rbp+0x67], r15b
+        a.emit(&[0x0F, 0x85]);
+        a.rel_abs(base + 0x6A2_E274, 0);
+        a.emit(&[0xC4, 0xC1, 0x7A, 0x10, 0x06]); // vmovss xmm0, [r14]
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x6A2_E268, 0);
+
+        let blob = a.finish()?;
+        if blob.len() > 0x480 {
+            bail!("黑哨跳板代码超出预留空间 ({} bytes)", blob.len());
+        }
+
+        // 先写入 RWX 代码洞并设置初始 our_side，再装 4 个 5-byte 跳转补丁
+        p.make_rwx(cave, 0x480)?;
+        p.write_bytes(cave, &blob)?;
+
+        let make_jmp = |from: usize, to: usize, total_len: usize| -> Result<Vec<u8>> {
+            let rel = i32::try_from(to as i64 - (from as i64 + 5))
+                .map_err(|_| anyhow!("跳转偏移越界"))?;
+            let mut v = vec![0x90u8; total_len];
+            v[0] = 0xE9;
+            v[1..5].copy_from_slice(&rel.to_le_bytes());
+            Ok(v)
+        };
+        let make_call = |from: usize, to: usize| -> Result<Vec<u8>> {
+            let rel = i32::try_from(to as i64 - (from as i64 + 5))
+                .map_err(|_| anyhow!("调用偏移越界"))?;
+            let mut v = vec![0xE8u8; 5];
+            v[1..5].copy_from_slice(&rel.to_le_bytes());
+            Ok(v)
+        };
+
+        p.patch_code(eval_addr, &make_jmp(eval_addr, hook_a, 8)?)?;
+        p.patch_code(card_addr, &make_jmp(card_addr, hook_b, 7)?)?;
+        p.patch_code(fin_addr, &make_call(fin_addr, hook_c)?)?;
+        p.patch_code(foul_addr, &make_jmp(foul_addr, hook_d, 11)?)?;
+
+        self.black_whistle_state = Some(TransferUnlockState {
+            cave_addr: cave,
+            patches: vec![
+                (eval_addr, BW_EVAL_ORIG.to_vec()),
+                (card_addr, BW_CARD_ORIG.to_vec()),
+                (fin_addr, BW_FIN_ORIG.to_vec()),
+                (foul_addr, BW_FOUL_ORIG.to_vec()),
+            ],
+        });
+        Ok(cave)
+    }
+
+    fn sync_black_whistle_flags(&mut self) -> Result<()> {
+        let any_on = self.bw_no_cards || self.bw_no_fouls || self.bw_opp_box_pk;
+        if !any_on {
+            self.black_whistle_flag.store(false, Ordering::Relaxed);
+            if let Some(st) = self.black_whistle_state.take() {
+                if let Some(p) = &self.proc {
+                    let _ = p.write::<u32>(st.cave_addr + 0x04, 0);
+                    let _ = p.write::<u32>(st.cave_addr + 0x08, 0);
+                    let _ = p.write::<u32>(st.cave_addr + 0x0C, 0);
+                    for (addr, orig) in st.patches {
+                        let _ = p.patch_code(addr, &orig);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let cave = self.ensure_black_whistle_hooks()?;
+        let p = self.proc()?;
+        let mode = self.team_mode.lock().clone();
+        let _ = apply_black_whistle_sync_tick(&p, self.gameplay_ptr_addr, &self.cfg.stamina, &mode, cave);
+        p.write::<u32>(cave + 0x04, u32::from(self.bw_no_cards))?;
+        p.write::<u32>(cave + 0x08, u32::from(self.bw_no_fouls))?;
+        p.write::<u32>(cave + 0x0C, u32::from(self.bw_opp_box_pk))?;
+        self.black_whistle_flag.store(true, Ordering::Relaxed);
+        self.ensure_worker()?;
+        Ok(())
+    }
+
+    fn disable_all_black_whistle(&mut self) -> Result<()> {
+        self.bw_no_cards = false;
+        self.bw_no_fouls = false;
+        self.bw_opp_box_pk = false;
+        self.sync_black_whistle_flags()
+    }
+
+    pub fn set_bw_no_cards(&mut self, enable: bool) -> Result<String> {
+        let _ = self.proc()?;
+        self.bw_no_cards = enable;
+        if let Err(e) = self.sync_black_whistle_flags() {
+            self.bw_no_cards = !enable;
+            return Err(e);
+        }
+        Ok(if enable {
+            "🟨 黑哨已开启：我方犯规绝不吃牌（零黄牌/零红牌，对手犯规照常吃牌）".into()
+        } else {
+            "🟨 已关闭「我方犯规不吃牌」，恢复正常裁判出牌".into()
+        })
+    }
+
+    pub fn set_bw_no_fouls(&mut self, enable: bool) -> Result<String> {
+        let _ = self.proc()?;
+        self.bw_no_fouls = enable;
+        if let Err(e) = self.sync_black_whistle_flags() {
+            self.bw_no_fouls = !enable;
+            return Err(e);
+        }
+        Ok(if enable {
+            "🙈 超级黑哨已开启：我方犯规彻底不吹哨（不判任意球/点球/不吃牌，对手犯规照常吹）".into()
+        } else {
+            "🙈 已关闭「我方犯规彻底不吹哨」，恢复正常判罚".into()
+        })
+    }
+
+    pub fn set_bw_opp_box_pk(&mut self, enable: bool) -> Result<String> {
+        let _ = self.proc()?;
+        self.bw_opp_box_pk = enable;
+        if let Err(e) = self.sync_black_whistle_flags() {
+            self.bw_opp_box_pk = !enable;
+            return Err(e);
+        }
+        Ok(if enable {
+            "🎯 黑哨点球已开启：对手在对方禁区内稍有身体接触/伸脚即判我方点球（我方禁区正常防守）".into()
+        } else {
+            "🎯 已关闭「对面禁区内一碰就点球」，恢复正常禁区判罚".into()
+        })
+    }
+
+    // ============================================================
     // 21. Cat 3: 内存 TDB 球员库加载与直改封装
     // ============================================================
     pub fn load_player_catalog(&self) -> Result<PlayerCatalog> {
@@ -2256,6 +2689,20 @@ const GOAL_CHECKER_SIG: &str =
     "48 8B 88 E8 09 00 00 45 8B C5 E8 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 0F 84 A9 01 00 00 89 9F 04 16 00 00 8B D3";
 const GOAL_CHECKER_ORIG: [u8; 6] = [0x4C, 0x8B, 0xE0, 0x48, 0x85, 0xC0];
 const GOAL_CAVE_RVA: usize = 0x8C36580;
+
+// 单边黑哨引擎 Hook (FC27.exe+0x8C36B00..0x8C36F80):
+//   - CheckerFoul::Eval (0x1AB2E82): 我方犯规免吹 + 兜底清牌
+//   - FoulJudge (0x6A309B4) & FoulFinalize call (0x1AB3428): 我方犯规绝不吃黄/红牌
+//   - FoulEval (0x6A2E25D): 我方犯规提前返回 NoFoul + 对手禁区内一碰就点球
+const BLACK_WHISTLE_CAVE_RVA: usize = 0x8C3_6B00;
+const BW_EVAL_RVA: usize = 0x1AB_2E82;
+const BW_EVAL_ORIG: [u8; 8] = [0x84, 0xC0, 0x0F, 0x84, 0x37, 0x01, 0x00, 0x00];
+const BW_CARD_RVA: usize = 0x6A3_09B4;
+const BW_CARD_ORIG: [u8; 7] = [0x80, 0xBE, 0x8A, 0x01, 0x00, 0x00, 0x00];
+const BW_FIN_RVA: usize = 0x1AB_3428;
+const BW_FIN_ORIG: [u8; 5] = [0xE8, 0x07, 0x48, 0x18, 0x05];
+const BW_FOUL_RVA: usize = 0x6A2_E25D;
+const BW_FOUL_ORIG: [u8; 11] = [0x44, 0x38, 0x7D, 0x67, 0x75, 0x11, 0xC4, 0xC1, 0x7A, 0x10, 0x06];
 
 // Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
 const BUS_HOOK_SIG: &str =
@@ -2427,6 +2874,38 @@ fn restore_sub_backup(p: &GameProcess, sub_bk_arc: &Arc<Mutex<HashMap<usize, [i3
             let _ = p.write::<i32>(tb + off, orig[i]);
         }
     }
+}
+
+/// 50ms 后台同步：将当前比赛我方队侧 (0=主队, 1=客队) 实时同步给黑哨 Hook 控制块
+fn apply_black_whistle_sync_tick(
+    p: &GameProcess,
+    mg_ptr_addr: usize,
+    cfg: &StaminaCfg,
+    mode: &str,
+    cave_addr: usize,
+) -> Result<()> {
+    let side: u32 = match mode {
+        "home" => 0,
+        "away" => 1,
+        _ => {
+            if let Ok(mg) = get_match_gameplay(p, mg_ptr_addr) {
+                if let Ok(pm) = get_player_manager(p, mg) {
+                    let teams = detect_target_teams(p, mg, pm, cfg, mode);
+                    if teams.as_slice() == [1] {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+    };
+    p.write::<u32>(cave_addr, side)?;
+    Ok(())
 }
 
 /// 50ms 后台同步：在比赛中持续强制激活我方 TeamTactics.TeamPress (+0x7A0=1, +0x79C=1.0, +0x798>=0)

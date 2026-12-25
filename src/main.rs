@@ -1762,6 +1762,40 @@ impl TrainerApp {
             );
         }
 
+        let bw_no_cards = self.trainer.bw_no_cards;
+        let bw_no_fouls = self.trainer.bw_no_fouls;
+        let bw_opp_pk = self.trainer.bw_opp_box_pk;
+        let black_whistle_panel = panel("🏴‍☠️ 黑哨特权（单边偏哨：只偏向我方，对手照常挨吹）")
+            .child(
+                row()
+                    .child(switch_btn("bw_nocard", "🟨 我方犯规不吃牌 (零黄/红牌)", bw_no_cards).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_bw_no_cards(!bw_no_cards);
+                            this.report(r);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch_btn("bw_nofoul", "🙈 我方犯规彻底不吹哨 (单边免吹)", bw_no_fouls).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_bw_no_fouls(!bw_no_fouls);
+                            this.report(r);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch_btn("bw_opppk", "🎯 对面禁区内一碰就点球", bw_opp_pk).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_bw_opp_box_pk(!bw_opp_pk);
+                            this.report(r);
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(DIM)).child(
+                format!(
+                    "当前偏向队列：{our_lbl}（自动随我方识别模式切换）。三个开关相互独立、点亮即刻生效、关闭立即还原原版裁判判罚。"
+                ),
+            ));
+
         let fun_panel = panel("🎮 进阶玩法 & 娱乐恶搞 (射门/球门/金球/多倍得分/实时难度)")
             .child(fun_row1)
             .child(shot_side_row)
@@ -1776,6 +1810,7 @@ impl TrainerApp {
             .child(clock_panel)
             .child(stamina_panel)
             .child(boost_panel)
+            .child(black_whistle_panel)
             .child(fun_panel)
     }
 
