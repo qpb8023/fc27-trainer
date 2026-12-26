@@ -334,29 +334,24 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
-        // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook
+        // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook：先恢复原始字节，稍后按残留开关用新版跳板重装（确保热更新后立即生效）
         let bw_eval_addr = p.module_base + BW_EVAL_RVA;
         let bw_cave = p.module_base + BLACK_WHISTLE_CAVE_RVA;
         let mut cur_bw = [0u8; 5];
+        let mut pre_bw = (false, false, false);
         if p.read_bytes(bw_eval_addr, &mut cur_bw).is_ok() && cur_bw[0] == 0xE9 {
             let rel = i32::from_le_bytes(cur_bw[1..5].try_into().unwrap());
             let dest = (bw_eval_addr as i64 + 5 + rel as i64) as usize;
-            if dest >= bw_cave && dest < bw_cave + 0x300 {
-                self.black_whistle_state = Some(TransferUnlockState {
-                    cave_addr: bw_cave,
-                    patches: vec![
-                        (bw_eval_addr, BW_EVAL_ORIG.to_vec()),
-                        (p.module_base + BW_CARD_RVA, BW_CARD_ORIG.to_vec()),
-                        (p.module_base + BW_FIN_RVA, BW_FIN_ORIG.to_vec()),
-                        (p.module_base + BW_FOUL_RVA, BW_FOUL_ORIG.to_vec()),
-                    ],
-                });
-                self.bw_no_cards = p.read::<u32>(bw_cave + 0x04).unwrap_or(0) != 0;
-                self.bw_no_fouls = p.read::<u32>(bw_cave + 0x08).unwrap_or(0) != 0;
-                self.bw_opp_box_pk = p.read::<u32>(bw_cave + 0x0C).unwrap_or(0) != 0;
-                if self.bw_no_cards || self.bw_no_fouls || self.bw_opp_box_pk {
-                    self.black_whistle_flag.store(true, Ordering::Relaxed);
-                }
+            if dest >= bw_cave && dest < bw_cave + 0x480 {
+                pre_bw = (
+                    p.read::<u32>(bw_cave + 0x04).unwrap_or(0) != 0,
+                    p.read::<u32>(bw_cave + 0x08).unwrap_or(0) != 0,
+                    p.read::<u32>(bw_cave + 0x0C).unwrap_or(0) != 0,
+                );
+                let _ = p.patch_code(bw_eval_addr, &BW_EVAL_ORIG);
+                let _ = p.patch_code(p.module_base + BW_CARD_RVA, &BW_CARD_ORIG);
+                let _ = p.patch_code(p.module_base + BW_FIN_RVA, &BW_FIN_ORIG);
+                let _ = p.patch_code(p.module_base + BW_FOUL_RVA, &BW_FOUL_ORIG);
             }
         }
         let msg = format!(
@@ -368,6 +363,12 @@ impl Trainer {
             if pre_frozen { " [检测到比赛时间已冻结，可随时解除]" } else { "" }
         );
         self.proc = Some(Arc::new(p));
+        if pre_bw.0 || pre_bw.1 || pre_bw.2 {
+            self.bw_no_cards = pre_bw.0;
+            self.bw_no_fouls = pre_bw.1;
+            self.bw_opp_box_pk = pre_bw.2;
+            let _ = self.sync_black_whistle_flags();
+        }
         Ok(msg)
     }
 
@@ -2307,6 +2308,7 @@ impl Trainer {
         let mut a = BwAsm::new(cave);
 
         // --- HOOK A (patches 0x1AB2E82: test al, al; je 0x1AB2FC1) ---
+        // 仅在开启「我方犯规彻底不吹哨」时拦截我方犯规；绝不在 FoulFinalize 之后篡改 BookingType，避免破坏点球过场状态机
         let hook_a = a.label("HOOK_A");
         a.emit(&[0x84, 0xC0]); // test al, al
         a.emit(&[0x0F, 0x84]);
@@ -2315,32 +2317,19 @@ impl Trainer {
         a.rel_abs(no_fouls_addr, 1);
         a.emit(&[0x00]);
         a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("A_CARDS");
+        a.rel_lbl("A_PASS");
         a.emit(&[0x8B, 0x83, 0x58, 0x02, 0x00, 0x00]); // mov eax, [rbx+0x258] (fouler_team_side)
         a.emit(&[0x3B, 0x05]);
         a.rel_abs(our_side_addr, 0);
         a.emit(&[0x0F, 0x84]);
         a.rel_abs(base + 0x1AB_2FC1, 0); // OUR foul -> suppress completely!
-        a.label("A_CARDS");
-        a.emit(&[0x83, 0x3D]);
-        a.rel_abs(no_cards_addr, 1);
-        a.emit(&[0x00]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("A_PASS");
-        a.emit(&[0x8B, 0x83, 0x58, 0x02, 0x00, 0x00]);
-        a.emit(&[0x3B, 0x05]);
-        a.rel_abs(our_side_addr, 0);
-        a.emit(&[0x0F, 0x85]);
-        a.rel_lbl("A_PASS");
-        a.emit(&[0x83, 0xBB, 0xA4, 0x02, 0x00, 0x00, 0x01]); // cmp dword [rbx+0x2A4], 1
-        a.emit(&[0x0F, 0x8E]);
-        a.rel_lbl("A_PASS");
-        a.emit(&[0xC7, 0x83, 0xA4, 0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]); // BookingType = 1 (NoBooking)
         a.label("A_PASS");
         a.emit(&[0xE9]);
         a.rel_abs(base + 0x1AB_2E8A, 0);
 
         // --- HOOK B (patches 0x6A309B4: cmp byte [rsi+0x18A], 0) ---
+        // BookingType 枚举：1=NoBooking, 2=Warning(口头警告/判点球指向点球点，无牌), 3=黄牌, 4/5=蓝牌, 6=两黄, 7=直红
+        // 与 EA 原生 NoBookings (0x6A309BD) 保持一致：仅把 >=3 (真正出牌) 降为 1，保留 2 (WarningPK) 让点球过场顺畅进行
         let hook_b = a.label("HOOK_B");
         a.emit(&[0x83, 0x3D]);
         a.rel_abs(no_cards_addr, 1);
@@ -2351,8 +2340,8 @@ impl Trainer {
         a.rel_abs(our_side_addr, 0);
         a.emit(&[0x0F, 0x85]);
         a.rel_lbl("B_ORIG");
-        a.emit(&[0x83, 0xF8, 0x01]); // cmp eax, 1
-        a.emit(&[0x0F, 0x8E]);
+        a.emit(&[0x83, 0xF8, 0x03]); // cmp eax, 3 (3=Yellow, 4/5=Blue, 6=2ndYellow, 7=Red)
+        a.emit(&[0x0F, 0x8C]); // jl B_ORIG (保留 1=NoBooking 与 2=Warning)
         a.rel_lbl("B_ORIG");
         a.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1 (NoBooking)
         a.emit(&[0xE9]);
@@ -2363,6 +2352,7 @@ impl Trainer {
         a.rel_abs(base + 0x6A3_09BB, 0);
 
         // --- HOOK C (patches 0x1AB3428: call 0x6C37C34 -> call HOOK_C) ---
+        // 在 FoulFinalize 之前兜底把所有 >=3 的延迟/追加出牌降为 1，不篡改 rdx，让 FoulFinalize 原样初始化点球过场(WarningPK=2, choreo=0x2E)
         let hook_c = a.label("HOOK_C");
         a.emit(&[0x83, 0x3D]);
         a.rel_abs(no_cards_addr, 1);
@@ -2374,10 +2364,9 @@ impl Trainer {
         a.rel_abs(our_side_addr, 0);
         a.emit(&[0x0F, 0x85]);
         a.rel_lbl("C_TAIL");
-        a.emit(&[0x83, 0x79, 0x64, 0x01]); // cmp dword [rcx+0x64], 1
-        a.emit(&[0x7E, 0x07]); // jle +7
-        a.emit(&[0xC7, 0x41, 0x64, 0x01, 0x00, 0x00, 0x00]); // BookingType = 1
-        a.emit(&[0x48, 0x83, 0xCA, 0x08]); // or rdx, 8 (prevent DOGSO yellow upgrade)
+        a.emit(&[0x83, 0x79, 0x64, 0x03]); // cmp dword [rcx+0x64], 3 (仅拦截真正出牌 >=3)
+        a.emit(&[0x7C, 0x07]); // jl +7
+        a.emit(&[0xC7, 0x41, 0x64, 0x01, 0x00, 0x00, 0x00]); // BookingType = 1 (FoulFinalize 会为点球自动配好 WarningPK=2 无牌过场)
         a.label("C_TAIL");
         a.emit(&[0xE9]);
         a.rel_abs(base + 0x6C3_7C34, 0);
