@@ -189,7 +189,7 @@ impl TrainerApp {
         // 启动后静默后台检查 GitHub Releases 最新版本
         spawn_update_check(update_state.clone(), update_msg_queue.clone(), true);
 
-        // 后台轮询：每 120ms 检测全局快捷键 F1..F6、热更新状态/进度、暗色标题栏应用，每 ~1s 刷新比赛状态
+        // 后台轮询：每 120ms 检测全局快捷键 F1..F5、热更新状态/进度、暗色标题栏应用，每 ~1s 刷新比赛状态
         cx.spawn(async move |this, cx| {
             let mut poller = HotkeyPoller::new();
             let mut tick = 0u32;
@@ -367,14 +367,6 @@ impl TrainerApp {
                 let r = self.trainer.set_our_team_99(next).map(|m| {
                     beep(next);
                     format!("[F5] {m}")
-                });
-                self.report(r);
-            }
-            6 => {
-                let next = !self.trainer.no_rules_enabled();
-                let r = self.trainer.set_no_rules(next).map(|m| {
-                    beep(next);
-                    format!("[F6] {m}")
                 });
                 self.report(r);
             }
@@ -1216,7 +1208,6 @@ impl TrainerApp {
         let frozen = self.trainer.timer_frozen();
         let stamina = self.trainer.infinite_stamina();
         let opp_drain = self.trainer.opp_zero_stamina();
-        let no_rules = self.trainer.no_rules_enabled();
         let unlim_subs = self.trainer.unlimited_subs();
         let bench_9 = self.trainer.bench_9_enabled;
         let team99 = self.trainer.our_team_99();
@@ -1440,22 +1431,10 @@ impl TrainerApp {
             );
         }
 
-        let boost_panel = panel("🔥 比分 / 裁判规则 / 局内强化")
+        let boost_panel = panel("🔥 比分 / 换人 / 局内强化")
             .child(score_row)
             .child(
                 row()
-                    .child(
-                        button(
-                            "norules",
-                            if no_rules { "🚫 无犯规/无越位/无伤病：开启 [F6]" } else { "🚫 无犯规/无越位/无伤病 [F6]" },
-                            no_rules,
-                        )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let r = this.trainer.set_no_rules(!no_rules);
-                            this.report(r);
-                            cx.notify();
-                        })),
-                    )
                     .child(
                         button(
                             "unlim_subs",
@@ -3498,7 +3477,7 @@ impl TrainerApp {
                     })),
                 )
                 .child(div().text_sm().text_color(rgb(TEXT)).child(
-                    "F1 冻结/解冻时间 | F2 我方无限体力 | F3 对手零体力 | F4 一键半场 | F5 我方99属性 | F6 无犯规无伤病",
+                    "F1 冻结/解冻时间 | F2 我方无限体力 | F3 对手零体力 | F4 一键半场 | F5 我方99属性",
                 )),
         );
 

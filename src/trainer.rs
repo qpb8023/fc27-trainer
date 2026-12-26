@@ -5,10 +5,10 @@
 //! - 一键结束当前半场 (MatchRules+0x16C4 = 0x10)
 //! - 实时比分读写 (MatchRules+0xBD8 -> +0xF68 -> +0x38FE0 -> +team*0x238F8+0x22D74)
 //! - 我方无限体力 / 对手全员零体力 / 全局疲劳消耗倍率 (MatchRules+0x2D28/+0x2D2C)
-//! - 裁判无规则模式：无犯规 / 无越位 / 无红黄牌 / 无伤病 (MatchRules+0x1818..+0x181E)
+//! - 黑哨特权（单边偏哨）：我方犯规不吃牌 / 我方犯规彻底不吹哨 / 对面禁区内一碰就点球
 //! - 比赛内我方全员 99 全属性 / 5★ 花式 / 实时 PlayStyles+ (PlayerFatigue+0x18 -> 0x488 球员数据块)
 //! - 比赛内全局属性加成 (MatchRules+0x2CA0, 34 项属性)
-//! - 全局快捷键 F1~F6 (Win32 GetAsyncKeyState + 提示音)
+//! - 全局快捷键 F1~F5 (Win32 GetAsyncKeyState + 提示音)
 
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
@@ -70,12 +70,6 @@ struct TimerPatch {
     original: Vec<u8>,
 }
 
-#[derive(Clone)]
-struct RulesBackup {
-    addr: usize,
-    bytes: [u8; 7], // +0x1818..=+0x181E
-}
-
 struct TransferUnlockState {
     cave_addr: usize,
     patches: Vec<(usize, Vec<u8>)>,
@@ -110,8 +104,6 @@ pub struct Trainer {
     team_mode: Arc<Mutex<String>>,
     worker_stop: Arc<AtomicBool>,
     worker_thread: Option<JoinHandle<()>>,
-    // 裁判无规则模式备份
-    rules_backup: Option<RulesBackup>,
     // 我方全员 99 属性备份: (pdata_addr, fatigue_addr) -> (原始 34 项 i32, 原始 34 项 f32)
     attr_backup: HashMap<usize, (usize, [i32; 34], [f32; 34])>,
     // 对手 0 体力时临时降速备份: fatigue_addr -> 原始运动属性 (accel/sprint/agility/balance/reactions/stamina)
@@ -173,7 +165,6 @@ impl Trainer {
             team_mode: Arc::new(Mutex::new(mode)),
             worker_stop: Arc::new(AtomicBool::new(false)),
             worker_thread: None,
-            rules_backup: None,
             attr_backup: HashMap::new(),
             opp_athletic_backup: Arc::new(Mutex::new(HashMap::new())),
             sub_backup: Arc::new(Mutex::new(HashMap::new())),
@@ -352,6 +343,7 @@ impl Trainer {
                 let _ = p.patch_code(p.module_base + BW_CARD_RVA, &BW_CARD_ORIG);
                 let _ = p.patch_code(p.module_base + BW_FIN_RVA, &BW_FIN_ORIG);
                 let _ = p.patch_code(p.module_base + BW_FOUL_RVA, &BW_FOUL_ORIG);
+                let _ = p.patch_code(p.module_base + BW_PRE_RVA, &BW_PRE_ORIG);
             }
         }
         let msg = format!(
@@ -374,7 +366,6 @@ impl Trainer {
 
     pub fn detach(&mut self) {
         let _ = self.set_timer_frozen(false);
-        let _ = self.set_no_rules(false);
         let _ = self.set_our_team_99(false);
         let _ = self.set_our_team_5star_skills(false);
         let _ = self.restore_playstyles_in_match();
@@ -418,7 +409,6 @@ impl Trainer {
         let _ = self.set_unlimited_subs(false);
         let _ = self.set_bench_9(false);
         let _ = self.set_fatigue_multiplier(1.0);
-        let _ = self.set_no_rules(false);
         let _ = self.set_our_team_99(false);
         let _ = self.set_our_team_5star_skills(false);
         let _ = self.restore_playstyles_in_match();
@@ -790,43 +780,6 @@ impl Trainer {
         p.write::<f32>(rules + 0x2D28, m)?;
         p.write::<f32>(rules + 0x2D2C, m)?;
         Ok(format!("全局体力消耗倍率已设为 {m:.2}x"))
-    }
-
-    // ============================================================
-    // 7. 裁判无规则模式：无犯规 / 无伤病 / 无红黄牌 / 无越位
-    //    (lxSetRulesFoulOptionsOnTheFly: MatchRules + 0x1818..+0x181E)
-    // ============================================================
-    pub fn no_rules_enabled(&self) -> bool {
-        self.rules_backup.is_some()
-    }
-
-    pub fn set_no_rules(&mut self, on: bool) -> Result<String> {
-        if on == self.no_rules_enabled() {
-            return Ok(if on { "无规则模式已开启" } else { "裁判规则已恢复" }.into());
-        }
-        if on {
-            let p = self.proc()?;
-            let rules = get_match_rules(&p, self.gameplay_ptr_addr)?;
-            let mut orig = [0u8; 7];
-            p.read_bytes(rules + 0x1818, &mut orig)?;
-            // +0x1818 Fouls=0, +0x1819 Injuries=0, +0x181A Bookings=0, +0x181B Offsides=0, +0x181E Disable=1
-            let mut patched = orig;
-            patched[0] = 0; // +0x1818
-            patched[1] = 0; // +0x1819
-            patched[2] = 0; // +0x181A
-            patched[3] = 0; // +0x181B
-            patched[6] = 1; // +0x181E
-            p.write_bytes(rules + 0x1818, &patched)?;
-            self.rules_backup = Some(RulesBackup { addr: rules + 0x1818, bytes: orig });
-            Ok("已开启无规则模式 (无犯规 / 无越位 / 无红黄牌 / 无伤病)".into())
-        } else if let Some(bk) = self.rules_backup.take() {
-            if let Some(p) = &self.proc {
-                let _ = p.write_bytes(bk.addr, &bk.bytes);
-            }
-            Ok("已恢复正常裁判规则与伤病".into())
-        } else {
-            Ok("裁判规则正常".into())
-        }
     }
 
     // ============================================================
@@ -2232,6 +2185,7 @@ impl Trainer {
         let card_addr = base + BW_CARD_RVA;
         let fin_addr = base + BW_FIN_RVA;
         let foul_addr = base + BW_FOUL_RVA;
+        let pre_addr = base + BW_PRE_RVA;
 
         // 校验目标字节防止版本错位
         let mut chk = [0u8; 11];
@@ -2251,9 +2205,13 @@ impl Trainer {
         if chk[..11] != BW_FOUL_ORIG && chk[0] != 0xE9 {
             bail!("FoulEval 判罚阈值特征字节不匹配，已安全取消");
         }
+        p.read_bytes(pre_addr, &mut chk[..10])?;
+        if chk[..10] != BW_PRE_ORIG && chk[0] != 0xE9 {
+            bail!("FoulDetector 接触预判特征字节不匹配，已安全取消");
+        }
 
-        // 构造共享控制块 (+0x00 our_side, +0x04 no_cards, +0x08 no_fouls, +0x0C opp_box_pk, +0x10 2.5f)
-        // 与 4 个精准无栈漂移 x64 跳板
+        // 构造共享控制块 (+0x00 our_side, +0x04 no_cards, +0x08 no_fouls, +0x0C opp_box_pk, +0x10 0.5f)
+        // 与 5 个精准无栈漂移 x64 跳板
         let our_side_addr = cave;
         let no_cards_addr = cave + 0x04;
         let no_fouls_addr = cave + 0x08;
@@ -2269,7 +2227,7 @@ impl Trainer {
         impl BwAsm {
             fn new(base: usize) -> Self {
                 let mut buf = vec![0u8; 0x20];
-                buf[0x10..0x14].copy_from_slice(&2.5f32.to_le_bytes());
+                buf[0x10..0x14].copy_from_slice(&0.5f32.to_le_bytes());
                 Self { base, buf, labels: HashMap::new(), fixups: Vec::new() }
             }
             fn label(&mut self, name: &'static str) -> usize {
@@ -2372,6 +2330,8 @@ impl Trainer {
         a.rel_abs(base + 0x6C3_7C34, 0);
 
         // --- HOOK D (patches 0x6A2E25D: 11 bytes before vcomiss xmm0, [r13]) ---
+        // 使用 [rdi+0x342B0] 作为主客队阵营 (0=主, 1=客, 半场不翻转) 对比 our_side，
+        // 仅在调用 IsPosInDefendingPenaltyBox 时通过 Team[side] 读取会随半场翻转的防守球门方向 ([+0x488])
         let hook_d = a.label("HOOK_D");
         a.emit(&[0x8B, 0x05]);
         a.rel_abs(no_fouls_addr, 0);
@@ -2380,36 +2340,8 @@ impl Trainer {
         a.emit(&[0x85, 0xC0]);
         a.emit(&[0x0F, 0x84]);
         a.rel_lbl("D_ORIG");
-        a.emit(&[0x48, 0x8B, 0x4F, 0x28]); // mov rcx, [rdi+0x28]
-        a.emit(&[0x48, 0x85, 0xC9]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x8B, 0xD6]); // mov edx, esi
-        a.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
-        a.emit(&[0xE8]);
-        a.rel_abs(base + 0x137_0338, 0); // GetPlayerById
-        a.emit(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
-        a.emit(&[0x48, 0x85, 0xC0]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x48, 0x8B, 0x80, 0xF0, 0x00, 0x00, 0x00]); // [rax+0xF0]
-        a.emit(&[0x48, 0x85, 0xC0]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x48, 0x8B, 0x80, 0x08, 0x18, 0x00, 0x00]); // [rax+0x1808]
-        a.emit(&[0x48, 0x85, 0xC0]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x48, 0x8B, 0x40, 0x78]); // [rax+0x78]
-        a.emit(&[0x48, 0x85, 0xC0]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x48, 0x8B, 0x00]); // [rax]
-        a.emit(&[0x48, 0x85, 0xC0]);
-        a.emit(&[0x0F, 0x84]);
-        a.rel_lbl("D_ORIG");
-        a.emit(&[0x8B, 0x90, 0x88, 0x04, 0x00, 0x00]); // mov edx, [rax+0x488] (fouler_team_side)
-        a.emit(&[0x83, 0xFA, 0x01]);
+        a.emit(&[0x8B, 0x8F, 0xB0, 0x42, 0x03, 0x00]); // mov ecx, [rdi+0x342B0] (fouler_team_side: 0=Home, 1=Away)
+        a.emit(&[0x83, 0xF9, 0x01]);
         a.emit(&[0x0F, 0x87]);
         a.rel_lbl("D_ORIG");
         // Check 1: our_no_fouls -> OUR foul immediately returns 0 (NoFoul)
@@ -2418,7 +2350,7 @@ impl Trainer {
         a.emit(&[0x00]);
         a.emit(&[0x0F, 0x84]);
         a.rel_lbl("D_CHK_PK");
-        a.emit(&[0x3B, 0x15]);
+        a.emit(&[0x3B, 0x0D]); // cmp ecx, [OUR_SIDE]
         a.rel_abs(our_side_addr, 0);
         a.emit(&[0x0F, 0x84]);
         a.rel_abs(base + 0x6A2_E64F, 0);
@@ -2429,12 +2361,12 @@ impl Trainer {
         a.emit(&[0x00]);
         a.emit(&[0x0F, 0x84]);
         a.rel_lbl("D_ORIG");
-        a.emit(&[0x8B, 0x05]);
+        a.emit(&[0x8B, 0x05]); // mov eax, [OUR_SIDE]
         a.rel_abs(our_side_addr, 0);
         a.emit(&[0x83, 0xF8, 0x01]);
         a.emit(&[0x0F, 0x87]);
         a.rel_lbl("D_ORIG");
-        a.emit(&[0x3B, 0xD0]); // cmp fouler_side, our_side
+        a.emit(&[0x39, 0xC1]); // cmp ecx, eax (fouler_team_side == our_side?)
         a.emit(&[0x0F, 0x84]);
         a.rel_lbl("D_ORIG"); // ignore our own defense!
         // Require raw contact_score ([r14]) > 0.0f so zero-contact dribbling never phantom-whistles
@@ -2443,6 +2375,28 @@ impl Trainer {
         a.emit(&[0xC5, 0xF8, 0x2E, 0xC1]); // vucomiss xmm0, xmm1
         a.emit(&[0x0F, 0x86]);
         a.rel_lbl("D_ORIG");
+        // Resolve opponent's current defending pitch end ([Team[ecx]+0x80]->[0]+0x488)
+        a.emit(&[0x48, 0x8B, 0x47, 0x28]); // mov rax, [rdi+0x28]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x40, 0x38]); // mov rax, [rax+0x38]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x04, 0xC8]); // mov rax, [rax+rcx*8]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x80, 0x80, 0x00, 0x00, 0x00]); // mov rax, [rax+0x80]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+        a.emit(&[0x48, 0x85, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("D_ORIG");
+        a.emit(&[0x8B, 0x90, 0x88, 0x04, 0x00, 0x00]); // mov edx, [rax+0x488] (opp_defending_end)
         a.emit(&[0x48, 0x8B, 0x4F, 0x40]); // mov rcx, [rdi+0x40] (pitch)
         a.emit(&[0x48, 0x85, 0xC9]);
         a.emit(&[0x0F, 0x84]);
@@ -2469,12 +2423,82 @@ impl Trainer {
         a.emit(&[0xE9]);
         a.rel_abs(base + 0x6A2_E268, 0);
 
+        // --- HOOK E (patches 0x206F2C3: vcomiss xmm9, [rdi]; jbe 0x206F633, 10 bytes) ---
+        // FoulDetector::CheckFoul 的前置接触门槛：游戏会在此处把轻度身体接触提前过滤掉，导致根本进不了 FoulEval；
+        // 开启「对面禁区内一碰就点球」时，对手在对方禁区内任何 >0 的身体接触直接放行进入犯规/点球流程
+        let hook_e = a.label("HOOK_E");
+        a.emit(&[0x83, 0x3D]);
+        a.rel_abs(opp_pk_addr, 1);
+        a.emit(&[0x00]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x41, 0x8B, 0x86, 0xB0, 0x42, 0x03, 0x00]); // mov eax, [r14+0x342B0] (fouler_team_side)
+        a.emit(&[0x83, 0xF8, 0x01]);
+        a.emit(&[0x0F, 0x87]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x8B, 0x0D]); // mov ecx, [OUR_SIDE]
+        a.rel_abs(our_side_addr, 0);
+        a.emit(&[0x83, 0xF9, 0x01]);
+        a.emit(&[0x0F, 0x87]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x39, 0xC8]); // cmp eax, ecx (fouler_side == our_side?)
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0xC5, 0xF8, 0x57, 0xC0]); // vxorps xmm0, xmm0, xmm0
+        a.emit(&[0xC4, 0x61, 0x78, 0x2E, 0xC8]); // vucomiss xmm9, xmm0 (require contact_score > 0.0f)
+        a.emit(&[0x0F, 0x86]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x49, 0x8B, 0x4E, 0x28]); // mov rcx, [r14+0x28]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x48, 0x8B, 0x49, 0x38]); // mov rcx, [rcx+0x38]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x48, 0x8B, 0x0C, 0xC1]); // mov rcx, [rcx+rax*8]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x48, 0x8B, 0x89, 0x80, 0x00, 0x00, 0x00]); // mov rcx, [rcx+0x80]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x48, 0x8B, 0x09]); // mov rcx, [rcx]
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x8B, 0x91, 0x88, 0x04, 0x00, 0x00]); // mov edx, [rcx+0x488] (opp_defending_end)
+        a.emit(&[0x49, 0x8B, 0x4E, 0x40]); // mov rcx, [r14+0x40] (pitch)
+        a.emit(&[0x48, 0x85, 0xC9]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0x4D, 0x8D, 0x86, 0xD0, 0x42, 0x03, 0x00]); // lea r8, [r14+0x342D0] (contact pos)
+        a.emit(&[0x48, 0x83, 0xEC, 0x20]);
+        a.emit(&[0xE8]);
+        a.rel_abs(base + 0x248_2E88, 0); // IsPosInDefendingPenaltyBox
+        a.emit(&[0x48, 0x83, 0xC4, 0x20]);
+        a.emit(&[0x84, 0xC0]);
+        a.emit(&[0x0F, 0x84]);
+        a.rel_lbl("E_ORIG");
+        a.emit(&[0xC5, 0x7A, 0x10, 0x0F]); // vmovss xmm9, [rdi] (threshold)
+        a.emit(&[0xC4, 0x61, 0x32, 0x58, 0x0D]); // vaddss xmm9, xmm9, [BOOST_F32]
+        a.rel_abs(boost_addr, 0);
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x206_F2CD, 0); // bypass pre-check -> FoulEval -> PENALTY KICK!
+        a.label("E_ORIG");
+        a.emit(&[0xC5, 0x78, 0x2F, 0x0F]); // vcomiss xmm9, [rdi]
+        a.emit(&[0x0F, 0x86]);
+        a.rel_abs(base + 0x206_F633, 0);
+        a.emit(&[0xE9]);
+        a.rel_abs(base + 0x206_F2CD, 0);
+
         let blob = a.finish()?;
         if blob.len() > 0x480 {
             bail!("黑哨跳板代码超出预留空间 ({} bytes)", blob.len());
         }
 
-        // 先写入 RWX 代码洞并设置初始 our_side，再装 4 个 5-byte 跳转补丁
+        // 先写入 RWX 代码洞并设置初始 our_side，再装 5 个 5-byte 跳转补丁
         p.make_rwx(cave, 0x480)?;
         p.write_bytes(cave, &blob)?;
 
@@ -2498,6 +2522,7 @@ impl Trainer {
         p.patch_code(card_addr, &make_jmp(card_addr, hook_b, 7)?)?;
         p.patch_code(fin_addr, &make_call(fin_addr, hook_c)?)?;
         p.patch_code(foul_addr, &make_jmp(foul_addr, hook_d, 11)?)?;
+        p.patch_code(pre_addr, &make_jmp(pre_addr, hook_e, 10)?)?;
 
         self.black_whistle_state = Some(TransferUnlockState {
             cave_addr: cave,
@@ -2506,6 +2531,7 @@ impl Trainer {
                 (card_addr, BW_CARD_ORIG.to_vec()),
                 (fin_addr, BW_FIN_ORIG.to_vec()),
                 (foul_addr, BW_FOUL_ORIG.to_vec()),
+                (pre_addr, BW_PRE_ORIG.to_vec()),
             ],
         });
         Ok(cave)
@@ -2699,6 +2725,8 @@ const BW_FIN_RVA: usize = 0x1AB_3428;
 const BW_FIN_ORIG: [u8; 5] = [0xE8, 0x07, 0x48, 0x18, 0x05];
 const BW_FOUL_RVA: usize = 0x6A2_E25D;
 const BW_FOUL_ORIG: [u8; 11] = [0x44, 0x38, 0x7D, 0x67, 0x75, 0x11, 0xC4, 0xC1, 0x7A, 0x10, 0x06];
+const BW_PRE_RVA: usize = 0x206_F2C3;
+const BW_PRE_ORIG: [u8; 10] = [0xC5, 0x78, 0x2F, 0x0F, 0x0F, 0x86, 0x66, 0x03, 0x00, 0x00];
 
 // Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
 const BUS_HOOK_SIG: &str =
@@ -3453,22 +3481,22 @@ pub fn beep(high: bool) {
     });
 }
 
-/// 轮询全局功能键 F1..F6 的边沿触发状态
+/// 轮询全局功能键 F1..F5 的边沿触发状态
 pub struct HotkeyPoller {
-    prev: [bool; 6],
+    prev: [bool; 5],
 }
 
 impl HotkeyPoller {
     pub fn new() -> Self {
-        Self { prev: [false; 6] }
+        Self { prev: [false; 5] }
     }
 
-    /// 返回本次新按下的键序号 (1..=6 对应 F1..=F6)
+    /// 返回本次新按下的键序号 (1..=5 对应 F1..=F5)
     pub fn poll(&mut self) -> Vec<u8> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+            GetAsyncKeyState, VK_F1, VK_F2, VK_F3, VK_F4, VK_F5,
         };
-        let keys = [VK_F1, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6];
+        let keys = [VK_F1, VK_F2, VK_F3, VK_F4, VK_F5];
         let mut fired = Vec::new();
         for (i, &vk) in keys.iter().enumerate() {
             let down = unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };

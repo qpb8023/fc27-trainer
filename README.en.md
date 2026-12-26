@@ -24,7 +24,7 @@ A lightweight, standalone desktop trainer for **EA SPORTS FC 27**. **Single-file
 - **Stamina & Pressing**: Infinite stamina for your team `[F2]` (auto-detects your side or choose Home/Away), drain opponent stamina to zero `[F3]`, fatigue multiplier, and **Relentless Pressing Mode** for continuous high-intensity team press without spamming D-Pad tactics.
 - **Substitutions & Bench**: **Unlimited in-match substitutions (unlimited subs & windows)** and **expanded 9-player match bench**.
 - **Biased Referee (One-Sided)**: Three independent switches favoring your team while keeping normal calls against the opponent — **No Cards for Your Team**, **No Fouls Called on Your Team**, and **Instant Penalty on Any Opponent Contact in Their Box**.
-- **Score & Team Boosts**: Live score controls for your team and the opponent, no fouls / offsides / bookings / injuries `[F6]`, 99 attributes for your squad `[F5]`, 5★ skill moves for your team, and live PlayStyles / PlayStyle+ injection.
+- **Score & Team Boosts**: Live score controls for your team and the opponent, 99 attributes for your squad `[F5]`, 5★ skill moves for your team, and live PlayStyles / PlayStyle+ injection.
 - **Fun Match Modifiers**:
   - Zero shooting & passing error
   - Lock shots to the left or right corner
@@ -62,7 +62,6 @@ Toggle key match features without Alt-Tabbing (with audio beep feedback):
 - `F3` Zero Opponent Stamina
 - `F4` End Current Half
 - `F5` 99 Squad Attributes
-- `F6` No Fouls / Offsides / Injuries
 
 ## Download & Run
 
