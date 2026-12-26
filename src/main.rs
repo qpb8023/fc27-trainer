@@ -491,14 +491,18 @@ impl TrainerApp {
     }
 
     fn ensure_catalog_loaded(&mut self) -> bool {
-        if self.catalog.is_some() {
-            return true;
+        if let Some(ref cat) = self.catalog {
+            if !self.trainer.is_catalog_stale(cat) {
+                return true;
+            }
+            // 检测到进入生涯存档 / 切换存档 / 比赛返回导致内存数据库地址变化，静默重载最新目录
+            self.catalog = None;
         }
         match self.trainer.load_player_catalog() {
             Ok(cat) => {
                 let cnt = cat.players.len();
                 let tbls = cat.total_tables;
-                if self.target_team_id.is_none() {
+                if self.target_team_id.is_none() || self.target_team_id == Some(FREE_AGENTS_TEAM_ID) {
                     self.target_team_id = Some(
                         cat.career_team
                             .as_ref()
@@ -599,7 +603,12 @@ impl TrainerApp {
                 if let Some(idx) = cur_idx {
                     self.refresh_editor_fields_from_idx(idx);
                 }
-                self.push_log(format!("{msg}{saved_note}"));
+                let match_note = if patch.form.is_some() && self.trainer.read_match_info().is_some() {
+                    " [提示：当前已在比赛中，状态加成已写入生涯库并将于下场开球生效；本场加能力请用「对局修改→局内强化」]"
+                } else {
+                    ""
+                };
+                self.push_log(format!("{msg}{saved_note}{match_note}"));
             }
             Err(e) => self.push_log(format!("❌ {e}")),
         }
@@ -3351,7 +3360,13 @@ impl TrainerApp {
                                     ..Default::default()
                                 };
                                 let res = match this.catalog.as_mut() {
-                                    Some(cat) => this.trainer.write_career_batch(cat, &batch, &[], &[]),
+                                    Some(cat) => this.trainer.write_career_batch(cat, &batch, &[], &[]).map(|m| {
+                                        if this.trainer.read_match_info().is_some() {
+                                            format!("{m} | 提示：当前已在比赛中，状态加成将在下场开球生效（本场加能力请用「对局修改→局内强化」）")
+                                        } else {
+                                            m
+                                        }
+                                    }),
                                     None => Err(anyhow::anyhow!("内存数据库未就绪")),
                                 };
                                 this.report(res);
@@ -3376,7 +3391,13 @@ impl TrainerApp {
                                 let ps: Vec<u32> = this.sel_styles.iter().copied().collect();
                                 let psp: Vec<u32> = this.sel_styles_plus.iter().copied().collect();
                                 let res = match this.catalog.as_mut() {
-                                    Some(cat) => this.trainer.write_career_batch(cat, &batch, &ps, &psp),
+                                    Some(cat) => this.trainer.write_career_batch(cat, &batch, &ps, &psp).map(|m| {
+                                        if batch.team_max_form_and_heal && this.trainer.read_match_info().is_some() {
+                                            format!("{m} | 提示：当前已在比赛中，状态加成将在下场开球生效（本场加能力请用「对局修改→局内强化」）")
+                                        } else {
+                                            m
+                                        }
+                                    }),
                                     None => Err(anyhow::anyhow!("内存数据库未就绪")),
                                 };
                                 this.report(res);

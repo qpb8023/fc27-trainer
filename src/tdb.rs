@@ -483,6 +483,7 @@ struct CareerLiveManagers {
     growth_mgr: Option<usize>,     // hub[0x51] (arr @ +0xA38) — PlayerGrowthManager (mMatchActiveXp @ +0x658)
     morale_mgr: Option<usize>,     // hub[0x53] (arr @ +0xA78)
     suspension_mgr: Option<usize>, // hub[0x72] (arr @ +0xE58)
+    dom_mgr: Option<usize>,        // hub[0x94] (arr @ +0x1298) — DynamicOverallManager
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,7 +521,79 @@ impl CareerLiveManagers {
             growth_mgr: Self::get_mgr(p, hub, 0x51),
             morale_mgr: Self::get_mgr(p, hub, 0x53),
             suspension_mgr: Self::get_mgr(p, hub, 0x72),
+            dom_mgr: Self::get_mgr(p, hub, 0x94),
         })
+    }
+
+    /// 直接从实时生涯管理器 (PlayerFormManager+0x1C0 / PlayerMoraleManager+0x518) 读取当前玩家执教球队 ID
+    fn live_career_team_id(&self, p: &GameProcess) -> Option<i32> {
+        if let Some(pfm) = self.form_mgr {
+            if let Ok(node) = p.read::<u64>(pfm + 0x1C0) {
+                if is_valid_ptr(node) {
+                    let tid = p.read::<i32>(node as usize).unwrap_or(0);
+                    if tid > 0 && tid < 10_000_000 {
+                        return Some(tid);
+                    }
+                }
+            }
+        }
+        if let Some(pmm) = self.morale_mgr {
+            let tid = p.read::<i32>(pmm + 0x518).unwrap_or(0);
+            if tid > 0 && tid < 10_000_000 {
+                return Some(tid);
+            }
+        }
+        None
+    }
+
+    /// 立刻同步修改 DynamicOverallManager 缓存哈希表 (DOM+0x20) 中的动态状态/士气总评增量，
+    /// 保证在游戏主线程重算 RefreshUserSquad 之前，球队中心/球队管理读到的缓存增量已立即刷新
+    fn patch_live_dom_cache(
+        &self,
+        p: &GameProcess,
+        target_pid: Option<u32>,
+        form_delta: i8,
+        morale_delta: i8,
+    ) -> usize {
+        let Some(dom) = self.dom_mgr else { return 0 };
+        let buckets = p.read::<u64>(dom + 0x20).unwrap_or(0);
+        let nb = p.read::<u32>(dom + 0x28).unwrap_or(0) as usize;
+        if !is_valid_ptr(buckets) || nb == 0 || nb > 512 {
+            return 0;
+        }
+        let sentinel = p.read::<u64>(buckets as usize + nb * 8).unwrap_or(0);
+        let mut updated = 0usize;
+        for i in 0..nb {
+            let mut nd = p.read::<u64>(buckets as usize + i * 8).unwrap_or(0);
+            let mut guard = 0usize;
+            while is_valid_ptr(nd) && nd != sentinel && guard < 64 {
+                guard += 1;
+                let a = nd as usize;
+                let pid = p.read::<i32>(a).unwrap_or(-1);
+                if pid > 0 && target_pid.is_none_or(|want| want == pid as u32) {
+                    let base_ovr = p.read::<i32>(a + 0x08).unwrap_or(0);
+                    if (1..=99).contains(&base_ovr) {
+                        let room = (99 - base_ovr).max(0);
+                        let df = if form_delta > 0 {
+                            (form_delta as i32).min(room) as i8
+                        } else {
+                            form_delta
+                        };
+                        let room_after = (room - (df as i32).max(0)).max(0);
+                        let dm = if morale_delta > 0 {
+                            (morale_delta as i32).min(room_after) as i8
+                        } else {
+                            morale_delta
+                        };
+                        if p.write::<i8>(a + 0x0C, df).is_ok() && p.write::<i8>(a + 0x0E, dm).is_ok() {
+                            updated += 1;
+                        }
+                    }
+                }
+                nd = p.read::<u64>(a + 0xA8).unwrap_or(0);
+            }
+        }
+        updated
     }
 
     /// 构造在游戏主线程执行一次 DynamicOverallManager::RefreshUserSquad(DOM, 0) 的安全汇编桩
@@ -592,37 +665,74 @@ impl CareerLiveManagers {
     fn trigger_dom_refresh(p: &GameProcess) -> DomRefreshState {
         const DOM_GET_OVR_RVA: usize = 0x7C20_D84;
         const DOM_GET_ATTR_RVA: usize = 0x7C1F_5E0;
+        const DOM_FIND_CACHE_RVA: usize = 0x7C20_A50;
         const DOM_UPDATE_RVA: usize = 0x7C17_53C;
         const CAVE_RVA: usize = 0x8C36_600;
         const ORIG_OVR_5: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
         const ORIG_ATTR_7: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08];
+        const ORIG_FIND_5: [u8; 5] = [0x48, 0x89, 0x5C, 0x24, 0x08];
 
         let cave_addr = p.module_base + CAVE_RVA;
         let stub1_addr = cave_addr;
         let flag_addr = cave_addr + 0x80;
         let done_addr = cave_addr + 0x84;
         let stub2_addr = cave_addr + 0xA0;
+        let stub3_addr = cave_addr + 0x110;
 
-        // 优先走 AOB 定位 (若已打过我们的 E9 补丁则回退至已验证 RVA)
-        let dom_get_ovr = p
-            .aob_scan_all("48 89 5C 24 08 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E9 48 81 EC D0 00 00 00")
-            .ok()
-            .and_then(|v| (v.len() == 1).then(|| v[0]))
-            .unwrap_or(p.module_base + DOM_GET_OVR_RVA);
-        let dom_get_attr = p
-            .aob_scan_all("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 EC 50 49 63 F0 41 8A")
-            .ok()
-            .and_then(|v| (v.len() == 1).then(|| v[0]))
-            .unwrap_or(p.module_base + DOM_GET_ATTR_RVA);
-        let dom_update = p
-            .aob_scan_all("4C 8B F9 44 8A DA 48 8B 49 08 48 8B 81 38 10 00 00 4C 8B 00 41 80 78 2C")
-            .ok()
-            .and_then(|v| (v.len() == 1).then(|| v[0].saturating_sub(0x23)))
-            .unwrap_or(p.module_base + DOM_UPDATE_RVA);
+        // 快路径优先校验已知 RVA (毫秒级，避免每次重复全段扫描 150MB)，不匹配时再回退 AOB 扫描
+        let rva_ovr = p.module_base + DOM_GET_OVR_RVA;
+        let rva_attr = p.module_base + DOM_GET_ATTR_RVA;
+        let rva_find = p.module_base + DOM_FIND_CACHE_RVA;
+        let rva_update = p.module_base + DOM_UPDATE_RVA;
+
+        let check_head = |addr: usize, orig: &[u8]| -> bool {
+            let mut b = vec![0u8; orig.len()];
+            p.read_bytes(addr, &mut b).is_ok() && (b.as_slice() == orig || b[0] == 0xE9)
+        };
+
+        let dom_get_ovr = if check_head(rva_ovr, &ORIG_OVR_5) {
+            rva_ovr
+        } else {
+            p.aob_scan_all("48 89 5C 24 08 89 54 24 10 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E9 48 81 EC D0 00 00 00")
+                .ok()
+                .and_then(|v| (v.len() == 1).then(|| v[0]))
+                .unwrap_or(rva_ovr)
+        };
+        let dom_get_attr = if check_head(rva_attr, &ORIG_ATTR_7) {
+            rva_attr
+        } else {
+            p.aob_scan_all("48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 56 48 83 EC 50 49 63 F0 41 8A")
+                .ok()
+                .and_then(|v| (v.len() == 1).then(|| v[0]))
+                .unwrap_or(rva_attr)
+        };
+        let dom_find_cache = if check_head(rva_find, &ORIG_FIND_5) {
+            rva_find
+        } else {
+            p.aob_scan_all("48 89 5C 24 08 57 48 83 EC 20 48 63 DA 48 8B F9 8B D3 E8 F9 00 00 00")
+                .ok()
+                .and_then(|v| (v.len() == 1).then(|| v[0]))
+                .unwrap_or(rva_find)
+        };
+        let mut upd_check = [0u8; 6];
+        let dom_update = if p.read_bytes(rva_update + 0x23, &mut upd_check).is_ok()
+            && upd_check == [0x4C, 0x8B, 0xF9, 0x44, 0x8A, 0xDA]
+        {
+            rva_update
+        } else {
+            p.aob_scan_all("4C 8B F9 44 8A DA 48 8B 49 08 48 8B 81 38 10 00 00 4C 8B 00 41 80 78 2C")
+                .ok()
+                .and_then(|v| (v.len() == 1).then(|| v[0].saturating_sub(0x23)))
+                .unwrap_or(rva_update)
+        };
 
         let mut cur_ovr = [0u8; 5];
         let mut cur_attr = [0u8; 7];
-        if p.read_bytes(dom_get_ovr, &mut cur_ovr).is_err() || p.read_bytes(dom_get_attr, &mut cur_attr).is_err() {
+        let mut cur_find = [0u8; 5];
+        if p.read_bytes(dom_get_ovr, &mut cur_ovr).is_err()
+            || p.read_bytes(dom_get_attr, &mut cur_attr).is_err()
+            || p.read_bytes(dom_find_cache, &mut cur_find).is_err()
+        {
             return DomRefreshState::NotTriggered;
         }
         let Ok(rel_ovr) = i32::try_from(stub1_addr as i64 - (dom_get_ovr as i64 + 5)) else {
@@ -631,25 +741,38 @@ impl CareerLiveManagers {
         let Ok(rel_attr) = i32::try_from(stub2_addr as i64 - (dom_get_attr as i64 + 5)) else {
             return DomRefreshState::NotTriggered;
         };
+        let Ok(rel_find) = i32::try_from(stub3_addr as i64 - (dom_find_cache as i64 + 5)) else {
+            return DomRefreshState::NotTriggered;
+        };
         let mut jmp_ovr = [0xE9u8; 5];
         jmp_ovr[1..5].copy_from_slice(&rel_ovr.to_le_bytes());
         let mut jmp_attr = [0xE9u8, 0, 0, 0, 0, 0x90, 0x90];
         jmp_attr[1..5].copy_from_slice(&rel_attr.to_le_bytes());
+        let mut jmp_find = [0xE9u8; 5];
+        jmp_find[1..5].copy_from_slice(&rel_find.to_le_bytes());
 
         let ovr_ok = cur_ovr == ORIG_OVR_5 || cur_ovr == jmp_ovr;
         let attr_ok = cur_attr == ORIG_ATTR_7 || cur_attr == jmp_attr;
+        let find_ok = cur_find == ORIG_FIND_5 || cur_find == jmp_find;
         if !ovr_ok || !attr_ok {
             return DomRefreshState::NotTriggered;
         }
 
         // 检查代码洞为空白零填充或已写入我们的桩
         let mut cave_head = [0u8; 16];
-        if p.read_bytes(cave_addr, &mut cave_head).is_err() {
+        let mut stub3_head = [0u8; 16];
+        if p.read_bytes(cave_addr, &mut cave_head).is_err()
+            || p.read_bytes(stub3_addr, &mut stub3_head).is_err()
+        {
             return DomRefreshState::NotTriggered;
         }
         let already_written = cave_head[0] == 0x83 && cave_head[1] == 0x3D;
         let is_zero = cave_head.iter().all(|&b| b == 0);
         if !already_written && !is_zero {
+            return DomRefreshState::NotTriggered;
+        }
+
+        if p.make_rwx(cave_addr, 0x180).is_err() {
             return DomRefreshState::NotTriggered;
         }
 
@@ -669,10 +792,7 @@ impl CareerLiveManagers {
             ) else {
                 return DomRefreshState::NotTriggered;
             };
-            if stub1.len() > 0x78 || stub2.len() > 0x78 {
-                return DomRefreshState::NotTriggered;
-            }
-            if p.make_rwx(cave_addr, 0x180).is_err() {
+            if stub1.len() > 0x78 || stub2.len() > 0x6C {
                 return DomRefreshState::NotTriggered;
             }
             if p.write_bytes(stub1_addr, &stub1).is_err()
@@ -682,8 +802,28 @@ impl CareerLiveManagers {
             {
                 return DomRefreshState::NotTriggered;
             }
-        } else {
-            let _ = p.make_rwx(cave_addr, 0x180);
+        }
+
+        // 同时安装 stub3 (DOM::FindPlayerCache 0x7C20A50，覆盖球队中心/球队管理/赛前共 12 处调用点)
+        let stub3_written = stub3_head[0] == 0x83 && stub3_head[1] == 0x3D;
+        let stub3_zero = stub3_head.iter().all(|&b| b == 0);
+        if find_ok && (stub3_written || stub3_zero) {
+            if stub3_zero {
+                if let Some(stub3) = Self::build_dom_refresh_stub(
+                    stub3_addr,
+                    flag_addr,
+                    done_addr,
+                    dom_update,
+                    &ORIG_FIND_5,
+                    dom_find_cache + 5,
+                ) {
+                    if stub3.len() <= 0x6C && p.write_bytes(stub3_addr, &stub3).is_ok() && cur_find == ORIG_FIND_5 {
+                        let _ = p.patch_code(dom_find_cache, &jmp_find);
+                    }
+                }
+            } else if cur_find == ORIG_FIND_5 {
+                let _ = p.patch_code(dom_find_cache, &jmp_find);
+            }
         }
 
         if cur_ovr == ORIG_OVR_5 && p.patch_code(dom_get_ovr, &jmp_ovr).is_err() {
@@ -697,7 +837,7 @@ impl CareerLiveManagers {
         if p.write::<u32>(flag_addr, 1).is_err() {
             return DomRefreshState::NotTriggered;
         }
-        for _ in 0..6 {
+        for _ in 0..12 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             if p.read::<u32>(done_addr).unwrap_or(prev_done) != prev_done {
                 return DomRefreshState::RefreshedNow;
@@ -737,8 +877,8 @@ impl CareerLiveManagers {
                     1 => (40, 2, 5.2, 30, 90),
                     2 => (52, 3, 6.0, 52, 140),
                     3 => (60, 3, 6.5, 65, 140),
-                    4 => (72, 4, 7.8, 75, 195),
-                    _ => (100, 5, 9.5, 92, 300),
+                    4 => (75, 4, 8.2, 75, 195),
+                    _ => (100, 5, 10.0, 92, 300),
                 };
 
             // 1. PlayerFormManager: *(PFM + 0x1C0) -> node { teamid, beg @ +0x08, end @ +0x10 }, stride 0x78
@@ -762,6 +902,13 @@ impl CareerLiveManagers {
                                     let _ = p.write::<u8>(addr + 0x08, form_tier);
                                     for r in 0..10usize {
                                         let _ = p.write::<f32>(addr + 0x0C + r * 4, rating);
+                                    }
+                                    // PFM::TryPromoteTier5 (0x7EB128D) 要求 +0x58 (u16) > [PFM+0x1B4] (=80)
+                                    if form_tier >= 5 {
+                                        let cur_s = p.read::<u16>(addr + 0x58).unwrap_or(0);
+                                        if cur_s < 100 {
+                                            let _ = p.write::<u16>(addr + 0x58, 100);
+                                        }
                                     }
                                     form_cnt += 1;
                                 }
@@ -888,6 +1035,16 @@ impl CareerLiveManagers {
         }
 
         let dom_state = if form_cnt > 0 || morale_cnt > 0 {
+            if let Some(level) = form_0_to_5 {
+                let (df, dm): (i8, i8) = match level.clamp(0, 5) {
+                    0 => (-3, -2),
+                    1 => (-2, -1),
+                    2 | 3 => (0, 0),
+                    4 => (1, 1),
+                    _ => (2, 1),
+                };
+                let _ = self.patch_live_dom_cache(p, target_pid, df, dm);
+            }
             Self::trigger_dom_refresh(p)
         } else {
             DomRefreshState::NotTriggered
@@ -1340,6 +1497,8 @@ struct TransferBatchUndo {
 }
 
 pub struct PlayerCatalog {
+    pub fifa_db_addr: usize,
+    pub tdb_db_addr: usize,
     pub players_table: TdbTable,
     pub links_table: Option<TdbTable>,
     pub teams_table: Option<TdbTable>,
@@ -1498,6 +1657,16 @@ impl PlayerCatalog {
                         }
                     }
                 }
+            }
+        }
+
+        if career_team.is_none() {
+            if let Some(live_tid) = CareerLiveManagers::resolve(p).and_then(|cm| cm.live_career_team_id(p)) {
+                let name = team_names
+                    .get(&live_tid)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Team #{live_tid}"));
+                career_team = Some((live_tid, name));
             }
         }
 
@@ -1768,6 +1937,8 @@ impl PlayerCatalog {
         players.sort_by(|a, b| b.overall.cmp(&a.overall).then_with(|| a.player_id.cmp(&b.player_id)));
 
         Ok(Self {
+            fifa_db_addr: client.fifa_db_addr,
+            tdb_db_addr: client.tdb_db_addr,
             players_table: pt,
             links_table,
             teams_table,
@@ -1785,6 +1956,37 @@ impl PlayerCatalog {
             player_backups: HashMap::new(),
             last_transfer_undo: None,
         })
+    }
+
+    /// 极速校验当前缓存的 TDB 句柄/表缓冲区/生涯存档球队是否已经变化（例如从主菜单进入生涯存档、切换存档或比赛结束返回后）
+    pub fn is_stale(&self, p: &GameProcess, cfg: &Config) -> bool {
+        let Ok(client) = TdbClient::open(p, cfg) else {
+            return true;
+        };
+        if client.fifa_db_addr != self.fifa_db_addr || client.tdb_db_addr != self.tdb_db_addr {
+            return true;
+        }
+        if let Ok(pt) = client.open_table(p, &cfg.database.players_table) {
+            if pt.record_buf_addr != self.players_table.record_buf_addr
+                || pt.total_records != self.players_table.total_records
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
+        if let Ok(lt) = client.open_table(p, "teamplayerlinks") {
+            match &self.links_table {
+                Some(old) if old.record_buf_addr == lt.record_buf_addr && old.total_records == lt.total_records => {}
+                _ => return true,
+            }
+        }
+        if let Some(live_tid) = CareerLiveManagers::resolve(p).and_then(|cm| cm.live_career_team_id(p)) {
+            if self.career_team.as_ref().map(|(t, _)| *t) != Some(live_tid) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn team_display_name(&self, team_id: i32) -> String {
@@ -2215,9 +2417,10 @@ impl PlayerCatalog {
         if let (Some(lt), Some(lrow)) = (&self.links_table, self.players[idx].link_row) {
             if let Some(fm) = patch.form {
                 if lt.field("form").is_ok() {
-                    let v = lt.write_int_live(p, lrow, "form", fm.clamp(0, 5))?;
-                    self.players[idx].form = v;
-                    changes.push(format!("状态Form={v}/5"));
+                    if let Ok(v) = lt.write_int_live(p, lrow, "form", fm.clamp(0, 5)) {
+                        self.players[idx].form = v;
+                        changes.push(format!("状态Form={v}/5"));
+                    }
                 }
             }
             if patch.heal_and_clear_cards {
@@ -2291,10 +2494,15 @@ impl PlayerCatalog {
             || batch.team_apply_playstyles;
 
         if need_squad {
-            let (team_id, team_name) = self
-                .career_team
-                .clone()
-                .ok_or_else(|| anyhow!("未检测到生涯模式我方球队 (请先进入生涯存档并点击重新加载内存球员库)"))?;
+            let (team_id, team_name) = if let Some(ct) = self.career_team.clone() {
+                ct
+            } else if let Some(live_tid) = CareerLiveManagers::resolve(p).and_then(|cm| cm.live_career_team_id(p)) {
+                let tname = self.team_display_name(live_tid);
+                self.career_team = Some((live_tid, tname.clone()));
+                (live_tid, tname)
+            } else {
+                bail!("未检测到生涯模式我方球队 (请先进入生涯存档再操作)");
+            };
             let indices: Vec<usize> = self
                 .players
                 .iter()

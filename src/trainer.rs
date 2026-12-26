@@ -2597,6 +2597,13 @@ impl Trainer {
         PlayerCatalog::load(&p, &self.cfg)
     }
 
+    pub fn is_catalog_stale(&self, catalog: &PlayerCatalog) -> bool {
+        let Ok(p) = self.proc() else {
+            return true;
+        };
+        catalog.is_stale(&p, &self.cfg)
+    }
+
     pub fn write_tdb_player(
         &self,
         catalog: &mut PlayerCatalog,
