@@ -476,14 +476,142 @@ pub fn upgrade_live_coach_market_5star(p: &GameProcess) -> Option<usize> {
 }
 
 /// 生涯模式实时 C++ 管理器句柄 (通过 ServiceLocator key=0x1DE076A5 -> hub = *(svc+0x18) 定位)
-/// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、比赛经验值(MatchActiveXp)、士气(Morale)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
+/// 负责直接读写 FC27 生涯模式内存中真正生效的状态(Form)、比赛经验值(MatchActiveXp)、士气(Morale)、
+/// 球队出场时间定位(SquadRole)、体能/伤病(Fitness)和停赛/黄牌(Suspension)
 struct CareerLiveManagers {
     fitness_mgr: Option<usize>,    // hub[0x2D] (arr @ +0x5B8)
     form_mgr: Option<usize>,       // hub[0x50] (arr @ +0xA18)
     growth_mgr: Option<usize>,     // hub[0x51] (arr @ +0xA38) — PlayerGrowthManager (mMatchActiveXp @ +0x658)
     morale_mgr: Option<usize>,     // hub[0x53] (arr @ +0xA78)
+    squad_role_mgr: Option<usize>, // hub[0x57] (arr @ +0xAF8) — SquadRoleManager (entry stride 8: pid, role 1..5)
     suspension_mgr: Option<usize>, // hub[0x72] (arr @ +0xE58)
     dom_mgr: Option<usize>,        // hub[0x94] (arr @ +0x1298) — DynamicOverallManager
+}
+
+/// 生涯模式球队出场时间定位枚举 (SquadRoleManager: 1=关键..5=新星)
+pub const SQUAD_ROLE_OPTIONS: [(u8, &str); 5] = [
+    (1, "关键"),
+    (2, "重要"),
+    (3, "轮换"),
+    (4, "偶尔"),
+    (5, "新星"),
+];
+
+pub fn squad_role_name(role: u8) -> &'static str {
+    SQUAD_ROLE_OPTIONS
+        .iter()
+        .find(|&&(id, _)| id == role)
+        .map(|&(_, name)| name)
+        .unwrap_or("未知")
+}
+
+/// 从生涯实时 SquadRoleManager (hub[0x57]) 读取单个球员当前的出场时间定位 (1..=5)
+pub fn read_live_squad_role(p: &GameProcess, player_id: u32) -> Option<u8> {
+    let cm = CareerLiveManagers::resolve(p)?;
+    let srm = cm.squad_role_mgr?;
+    let beg = p.read::<u64>(srm + 0x18).ok()?;
+    let end = p.read::<u64>(srm + 0x20).ok()?;
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) > 256 * 8 {
+        return None;
+    }
+    let n = ((end - beg) as usize) / 8;
+    let mut buf = vec![0u8; n * 8];
+    p.read_bytes(beg as usize, &mut buf).ok()?;
+    for i in 0..n {
+        let off = i * 8;
+        let pid = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        if pid > 0 && pid as u32 == player_id {
+            let role = buf[off + 4];
+            if (1..=5).contains(&role) {
+                return Some(role);
+            }
+        }
+    }
+    None
+}
+
+/// 修改生涯模式实时球队出场时间定位 (SquadRoleManager) 并可选同步拉满出场时间满意度 (PlayerMoraleManager)
+/// - `target_pid = None`: 批量修改当前生涯执教球队全部球员；`Some(pid)`: 仅修改指定球员
+/// - `role_1_to_5`: 若为 `Some(1..=5)`，写入对应定位 (1=关键, 2=重要, 3=轮换, 4=偶尔, 5=新星)
+/// - `boost_playtime_happy`: 若为 `true`，立刻将出场时间满意度拉满至 92 (非常满意) 并触发动态总评缓存刷新
+/// 返回 `(role_updated, morale_updated)`
+pub fn set_live_squad_role_and_playtime(
+    p: &GameProcess,
+    target_pid: Option<u32>,
+    role_1_to_5: Option<u8>,
+    boost_playtime_happy: bool,
+) -> Result<(usize, usize)> {
+    let cm = CareerLiveManagers::resolve(p)
+        .ok_or_else(|| anyhow!("未检测到生涯模式实时管理器（请先载入生涯存档）"))?;
+    let mut role_cnt = 0usize;
+    let mut morale_cnt = 0usize;
+
+    if let Some(role) = role_1_to_5 {
+        if !(1..=5).contains(&role) {
+            bail!("无效的出场时间定位编号: {role} (有效范围 1..5)");
+        }
+        if let Some(srm) = cm.squad_role_mgr {
+            let beg = p.read::<u64>(srm + 0x18).unwrap_or(0);
+            let end = p.read::<u64>(srm + 0x20).unwrap_or(0);
+            if is_valid_ptr(beg) && end > beg && (end - beg) <= 256 * 8 {
+                let n = ((end - beg) as usize) / 8;
+                for i in 0..n {
+                    let addr = beg as usize + i * 8;
+                    let pid = p.read::<i32>(addr).unwrap_or(-1);
+                    if pid <= 0 {
+                        continue;
+                    }
+                    if target_pid.is_some_and(|want| want != pid as u32) {
+                        continue;
+                    }
+                    if p.write::<u8>(addr + 0x04, role).is_ok() {
+                        // 清除合同强承诺标记与待处理标记，避免额外违约不满惩罚
+                        let _ = p.write::<u8>(addr + 0x05, 0);
+                        let _ = p.write::<u8>(addr + 0x06, 0);
+                        role_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if boost_playtime_happy {
+        if let Some(pmm) = cm.morale_mgr {
+            let beg = p.read::<u64>(pmm + 0x528).unwrap_or(0);
+            let end = p.read::<u64>(pmm + 0x530).unwrap_or(0);
+            if is_valid_ptr(beg) && end > beg && (end - beg) <= 256 * 0x60 {
+                let n = ((end - beg) as usize) / 0x60;
+                for i in 0..n {
+                    let addr = beg as usize + i * 0x60;
+                    let pid = p.read::<i32>(addr).unwrap_or(-1);
+                    if pid <= 0 {
+                        continue;
+                    }
+                    if target_pid.is_some_and(|want| want != pid as u32) {
+                        continue;
+                    }
+                    // +0x1C SquadRoleMorale, +0x30 PlayTimeMorale(f32), +0x34 CombinedPlayTimeMorale, +0x38 RoleMorale(f32)
+                    let ok1 = p.write::<i32>(addr + 0x1C, 92).is_ok();
+                    let ok2 = p.write::<f32>(addr + 0x30, 92.0).is_ok();
+                    let ok3 = p.write::<i32>(addr + 0x34, 92).is_ok();
+                    let ok4 = p.write::<f32>(addr + 0x38, 92.0).is_ok();
+                    if let Ok(cur_ovr_m) = p.read::<i32>(addr + 0x2C) {
+                        if cur_ovr_m < 92 {
+                            let _ = p.write::<i32>(addr + 0x2C, 92);
+                        }
+                    }
+                    if ok1 && ok2 && ok3 && ok4 {
+                        morale_cnt += 1;
+                    }
+                }
+            }
+        }
+        if morale_cnt > 0 {
+            let _ = CareerLiveManagers::trigger_dom_refresh(p);
+        }
+    }
+
+    Ok((role_cnt, morale_cnt))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -520,6 +648,7 @@ impl CareerLiveManagers {
             form_mgr: Self::get_mgr(p, hub, 0x50),
             growth_mgr: Self::get_mgr(p, hub, 0x51),
             morale_mgr: Self::get_mgr(p, hub, 0x53),
+            squad_role_mgr: Self::get_mgr(p, hub, 0x57),
             suspension_mgr: Self::get_mgr(p, hub, 0x72),
             dom_mgr: Self::get_mgr(p, hub, 0x94),
         })

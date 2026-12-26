@@ -13,7 +13,8 @@
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
 use crate::tdb::{
-    set_live_career_max_squad_size, set_live_coach_slots, upgrade_live_coach_market_5star,
+    read_live_squad_role, set_live_career_max_squad_size, set_live_coach_slots,
+    set_live_squad_role_and_playtime, squad_role_name, upgrade_live_coach_market_5star,
     CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot,
 };
 use anyhow::{anyhow, bail, Result};
@@ -94,6 +95,8 @@ pub struct Trainer {
     coach_5star_state: Option<TransferUnlockState>,
     // 生涯模式转会名单 / 全球员瞬间探查完毕 Hook
     instant_scout_state: Option<TransferUnlockState>,
+    // 生涯模式出场时间满意度锁定 Hook (PMM::UpdateRoleMorale1 + PMM::UpdatePlayTimeMorale)
+    playtime_happy_state: Option<TransferUnlockState>,
     // 局内黑哨特权 Hook (我方犯规不吃牌 / 我方犯规不吹哨 / 对面禁区内一碰就点球)
     black_whistle_state: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
@@ -129,6 +132,7 @@ pub struct Trainer {
     pub unlimited_coach_slots: bool,
     pub coach_market_5star: bool,
     pub instant_scout_enabled: bool,
+    pub lock_playtime_happy_enabled: bool,
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -156,6 +160,7 @@ impl Trainer {
             coach_slots_state: None,
             coach_5star_state: None,
             instant_scout_state: None,
+            playtime_happy_state: None,
             black_whistle_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
@@ -182,6 +187,7 @@ impl Trainer {
             unlimited_coach_slots: false,
             coach_market_5star: false,
             instant_scout_enabled: false,
+            lock_playtime_happy_enabled: false,
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -325,6 +331,20 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的「出场时间永远满意」补丁
+        let pm1_addr = p.module_base + PMM_ROLE_MORALE1_RVA;
+        let pm2_addr = p.module_base + PMM_PLAYTIME_MORALE_RVA;
+        let mut cur_pm1 = [0u8; 11];
+        if p.read_bytes(pm1_addr, &mut cur_pm1).is_ok() && cur_pm1 == PMM_RET_92_11 {
+            self.playtime_happy_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: vec![
+                    (pm1_addr, PMM_ROLE_MORALE1_ORIG.to_vec()),
+                    (pm2_addr, PMM_PLAYTIME_MORALE_ORIG.to_vec()),
+                ],
+            });
+            self.lock_playtime_happy_enabled = true;
+        }
         // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook：先恢复原始字节，稍后按残留开关用新版跳板重装（确保热更新后立即生效）
         let bw_eval_addr = p.module_base + BW_EVAL_RVA;
         let bw_cave = p.module_base + BLACK_WHISTLE_CAVE_RVA;
@@ -385,6 +405,7 @@ impl Trainer {
         let _ = self.set_unlimited_coach_slots(false);
         let _ = self.set_coach_market_5star(false);
         let _ = self.set_instant_scout(false);
+        let _ = self.set_lock_playtime_happy(false);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
         self.our_stamina_flag.store(false, Ordering::Relaxed);
@@ -1862,6 +1883,92 @@ impl Trainer {
         Ok("全球员/转会名单瞬间探查完毕已开启！所有已添加或新添加到转会候选名单的球员立刻显示 100% 精确总评、34 项能力、身价与周薪，无需等待球探报告即可直接谈判签约".into())
     }
 
+    // ============================================================
+    // 16h. 生涯模式出场时间满意度锁定（不掉满意度 / 不闹离队）& 球队角色(出场时间定位)修改
+    //      - PMM::UpdateRoleMorale1 (0x7DF8220) & PMM::UpdatePlayTimeMorale (0x7DF6D80):
+    //        两处均直接返回 92.0f (非常满意 Tier 4，适配全 5 种球员性格)，跳过全部轮换/缺阵扣分与不满离队事件；
+    //        开启时同时立刻把当前阵容里所有球员的出场时间满意度拉满至 92，关闭时 100% 还原原版代码
+    // ============================================================
+    pub fn set_lock_playtime_happy(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.playtime_happy_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+            }
+            self.lock_playtime_happy_enabled = false;
+            return Ok("已关闭「出场时间永远满意」，恢复原版出场时间满意度结算".into());
+        }
+
+        let pm1_addr = p.module_base + PMM_ROLE_MORALE1_RVA;
+        let pm2_addr = p.module_base + PMM_PLAYTIME_MORALE_RVA;
+        if self.playtime_happy_state.is_none() {
+            let mut cur1 = [0u8; 11];
+            let mut cur2 = [0u8; 10];
+            p.read_bytes(pm1_addr, &mut cur1)?;
+            p.read_bytes(pm2_addr, &mut cur2)?;
+            if cur1 != PMM_ROLE_MORALE1_ORIG && cur1 != PMM_RET_92_11 {
+                bail!("出场时间锁定点 1 ({pm1_addr:#X}) 字节不匹配: {cur1:02X?}");
+            }
+            if cur2 != PMM_PLAYTIME_MORALE_ORIG && cur2 != PMM_RET_92_10 {
+                bail!("出场时间锁定点 2 ({pm2_addr:#X}) 字节不匹配: {cur2:02X?}");
+            }
+            if cur1 != PMM_RET_92_11 {
+                p.patch_code(pm1_addr, &PMM_RET_92_11)?;
+            }
+            if cur2 != PMM_RET_92_10 {
+                if let Err(e) = p.patch_code(pm2_addr, &PMM_RET_92_10) {
+                    let _ = p.patch_code(pm1_addr, &PMM_ROLE_MORALE1_ORIG);
+                    return Err(e);
+                }
+            }
+            self.playtime_happy_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: vec![
+                    (pm1_addr, PMM_ROLE_MORALE1_ORIG.to_vec()),
+                    (pm2_addr, PMM_PLAYTIME_MORALE_ORIG.to_vec()),
+                ],
+            });
+        }
+        self.lock_playtime_happy_enabled = true;
+
+        let note = match set_live_squad_role_and_playtime(&p, None, None, true) {
+            Ok((_, m_cnt)) if m_cnt > 0 => format!("已立即将当前全队 {m_cnt} 名球员的出场时间满意度拉满至非常满意"),
+            _ => "已预开启，载入生涯存档后全队球员出场时间将永远保持满意".into(),
+        };
+        Ok(format!("😊 出场时间永远满意已开启！{note}（传奇再多坐板凳也不会掉满意度或闹离队）"))
+    }
+
+    pub fn read_live_squad_role(&self, player_id: u32) -> Option<u8> {
+        let p = self.proc.as_ref()?;
+        read_live_squad_role(p, player_id)
+    }
+
+    pub fn set_live_squad_role(&self, target_pid: Option<u32>, role_1_to_5: u8) -> Result<String> {
+        let p = self.proc()?;
+        let (r_cnt, m_cnt) = set_live_squad_role_and_playtime(&p, target_pid, Some(role_1_to_5), true)?;
+        let rname = squad_role_name(role_1_to_5);
+        match target_pid {
+            Some(pid) => {
+                if r_cnt == 0 && m_cnt == 0 {
+                    bail!("未在当前生涯执教球队中找到球员 ID={pid}（仅支持修改我方当前生涯阵容中的球员）");
+                }
+                Ok(format!(
+                    "⏰ 已将球员 ID {pid} 的出场时间定位修改为「{rname}」，并同步拉满出场时间满意度（切换阵容中心即可看到刷新，保存存档永久生效）"
+                ))
+            }
+            None => {
+                if r_cnt == 0 && m_cnt == 0 {
+                    bail!("当前生涯阵容列表为空，请先载入生涯模式存档");
+                }
+                Ok(format!(
+                    "⏰ 全队出场时间定位修改成功！已将 {r_cnt} 名球员统一改为「{rname}」，并同步拉满 {m_cnt} 人的出场时间满意度（保存存档永久生效）"
+                ))
+            }
+        }
+    }
+
     pub fn set_disabled_goals(&mut self, home: bool, away: bool) -> Result<String> {
         const DISABLE_ALL_GOALS_MASK: u64 = 0x0F; // 4 bits -> popcnt == 4
         let p = self.proc()?;
@@ -2727,6 +2834,15 @@ const BW_FOUL_RVA: usize = 0x6A2_E25D;
 const BW_FOUL_ORIG: [u8; 11] = [0x44, 0x38, 0x7D, 0x67, 0x75, 0x11, 0xC4, 0xC1, 0x7A, 0x10, 0x06];
 const BW_PRE_RVA: usize = 0x206_F2C3;
 const BW_PRE_ORIG: [u8; 10] = [0xC5, 0x78, 0x2F, 0x0F, 0x0F, 0x86, 0x66, 0x03, 0x00, 0x00];
+
+// 生涯模式出场时间满意度锁定 (PMM::UpdateRoleMorale1 @ 0x7DF8220 & PMM::UpdatePlayTimeMorale @ 0x7DF6D80)
+// 10/11 字节原地返回 92.0f (0x42B80000)，零代码洞、零寄存器破坏、关闭 100% 还原
+const PMM_ROLE_MORALE1_RVA: usize = 0x7DF_8220;
+const PMM_PLAYTIME_MORALE_RVA: usize = 0x7DF_6D80;
+const PMM_ROLE_MORALE1_ORIG: [u8; 11] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x8B, 0xD1, 0x4D, 0x85, 0xC9];
+const PMM_PLAYTIME_MORALE_ORIG: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10];
+const PMM_RET_92_10: [u8; 10] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3];
+const PMM_RET_92_11: [u8; 11] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3, 0x90];
 
 // Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
 const BUS_HOOK_SIG: &str =

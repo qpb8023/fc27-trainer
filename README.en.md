@@ -42,7 +42,7 @@ A lightweight, standalone desktop trainer for **EA SPORTS FC 27**. **Single-file
 ### 3. 👤 Player Editor (Clean Per-Group Apply + Factory Restore)
 Organized into 4 focused sub-tabs (**Stats & Form / Positions / PlayStyles / Saved Snapshots**) so options and apply actions stay completely clear:
 - **Stats & Roles**: 99 Overall, 99 Potential, all 34 attributes to 99, permanent 5★/5★, one-click FC IQ Role `+` to `++` upgrade, rejuvenate (`-5` years), plus quick 1-click presets.
-- **Form & Health**: Set Match Form (Worst to Excellent), heal injuries and clear bookings, and refresh live Career morale, match experience, and dynamic rating boosts.
+- **Form, Health & Playing Time**: Set Match Form (Worst to Excellent), heal injuries and clear bookings, refresh live Career morale/match XP/dynamic rating boosts, and change an individual player's **Career Squad Role** (Crucial / Important / Rotation / Sporadic / Prospect).
 - **Positions**: Append or overwrite up to 7 usable positions (including main position so players never lose rating out of position).
 - **PlayStyles**: Toggle any FC 27 PlayStyle (normal or gold PlayStyle+) in append or overwrite mode.
 - **Persistent Snapshots & Restore**: Automatically stores pre-edit factory data locally so edits persist across restarts and can be reverted individually or all at once.
@@ -53,7 +53,8 @@ Organized into 4 focused sub-tabs (**Stats & Form / Positions / PlayStyles / Sav
   - Expand squad size limit (`52 → 200` players without forced releases)
   - Unlimited coach slots (`99`) and 5★ expert coach market
   - Instant full scouting knowledge on all players for immediate contract talks
-- **Squad & Club Batch Boosts**: Auto-detects your Career squad and youth academy for one-click max form/morale/match XP/fitness, injury healing, anti-aging, 5★/5★, Role `++`, 99 Potential/Attributes, Youth Academy 99 Potential, and maxed club ratings.
+  - **Always Happy with Playing Time (No Transfer Requests)**: Immediately maxes and locks playing-time satisfaction so benched stars and Icons never complain or ask to leave
+- **Squad Roles & Batch Boosts**: Change your entire squad's playing-time role (**Crucial / Important / Rotation / Sporadic / Prospect**) in one click; auto-detects your Career squad and youth academy for one-click max form/morale/match XP/fitness, injury healing, anti-aging, 5★/5★, Role `++`, 99 Potential/Attributes, Youth Academy 99 Potential, and maxed club ratings.
 
 ### 5. ⌨ In-Game Hotkeys
 Toggle key match features without Alt-Tabbing (with audio beep feedback):

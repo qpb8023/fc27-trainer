@@ -18,7 +18,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tdb::{CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile, FREE_AGENTS_TEAM_ID};
+use tdb::{
+    squad_role_name, CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile,
+    FREE_AGENTS_TEAM_ID, SQUAD_ROLE_OPTIONS,
+};
 use trainer::{beep, HotkeyPoller, Trainer};
 
 // ---------------- 配色 ----------------
@@ -146,6 +149,8 @@ struct TrainerApp {
     positions: Vec<i32>,
     append_positions: bool,
     form_val: i32, // 0..5 (teamplayerlinks.form)
+    squad_role_val: u8,        // 1..5 (1=关键, 2=重要, 3=轮换, 4=偶尔, 5=新星)
+    career_squad_role_val: u8, // 1..5 (生涯全队批量修改出场时间定位)
     heal_clear_cards: bool,
     perm_5star: bool,
     perm_pot99: bool,
@@ -303,6 +308,8 @@ impl TrainerApp {
             positions: Vec::new(),
             append_positions: true,
             form_val: 5,
+            squad_role_val: 4,
+            career_squad_role_val: 4,
             heal_clear_cards: false,
             perm_5star: false,
             perm_pot99: false,
@@ -528,8 +535,13 @@ impl TrainerApp {
         let Some(pl) = cat.players.get(cat_idx).cloned() else { return };
         self.player_id_str = pl.player_id.to_string();
         let h_str = if pl.height > 0 { format!(" · {}cm", pl.height) } else { String::new() };
+        let live_role = self.trainer.read_live_squad_role(pl.player_id);
+        let role_str = match live_role {
+            Some(r) => format!(" | 出场定位 {}", squad_role_name(r)),
+            None => String::new(),
+        };
         self.selected_player_label = format!(
-            "[{}] {}{} ({} | OVR {} / POT {} | {}★/{}★ | 状态 {}/5 | 角色 {}+/{}++)",
+            "[{}] {}{} ({} | OVR {} / POT {} | {}★/{}★ | 状态 {}/5 | 角色 {}+/{}++{})",
             pl.origin.short_label(),
             pl.name,
             h_str,
@@ -541,8 +553,12 @@ impl TrainerApp {
             pl.form,
             pl.role_plus_count(),
             pl.role_plusplus_count(),
+            role_str,
         )
         .into();
+        if let Some(r) = live_role {
+            self.squad_role_val = r;
+        }
         self.sel_styles = pl.playstyle_bits().into_iter().collect();
         self.sel_styles_plus = pl.playstyle_plus_bits().into_iter().collect();
         for &b in &self.sel_styles_plus {
@@ -2824,6 +2840,79 @@ impl TrainerApp {
                         )),
                     ));
 
+                // 卡片 3：生涯出场时间定位（球队角色）
+                let live_role_desc = if cur_pid > 0 {
+                    match self.trainer.read_live_squad_role(cur_pid) {
+                        Some(r) => format!("当前定位：{}", squad_role_name(r)),
+                        None => "当前未在我方生涯一线队中（载入生涯存档后可改本队球员）".into(),
+                    }
+                } else {
+                    "请先选择我方生涯球队中的球员".into()
+                };
+                let mut role_row = row();
+                for &(rid, rname) in &SQUAD_ROLE_OPTIONS {
+                    let lbl = format!("{rid} {rname}");
+                    role_row = role_row.child(
+                        pos_radio(
+                            ElementId::NamedInteger("srole".into(), rid as u64),
+                            lbl,
+                            self.squad_role_val == rid,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.squad_role_val = rid;
+                            cx.notify();
+                        })),
+                    );
+                }
+                let role_summary = format!(
+                    "待写入：出场时间定位「{}」并同步拉满该球员出场时间满意度 | {live_role_desc}",
+                    squad_role_name(self.squad_role_val)
+                );
+                let role_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("3. 生涯出场时间定位（球队角色：降低期望即可避免不满离队）"),
+                    )
+                    .child(role_row)
+                    .child(action_footer(
+                        role_summary,
+                        row().child(
+                            commit_btn("apply_srole_pl", "✓ 立即生效：修改出场时间定位", cur_pid > 0).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    let pid = this.player_id();
+                                    if pid == 0 {
+                                        this.push_log("❌ 请先选择球员");
+                                    } else {
+                                        let r = this.trainer.set_live_squad_role(Some(pid), this.squad_role_val);
+                                        let ok = r.is_ok();
+                                        this.report(r);
+                                        if ok {
+                                            if let Some(idx) = this
+                                                .catalog
+                                                .as_ref()
+                                                .and_then(|c| c.players.iter().position(|p| p.player_id == pid))
+                                            {
+                                                this.refresh_editor_fields_from_idx(idx);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    ));
+
                 div()
                     .flex()
                     .flex_col()
@@ -2831,6 +2920,7 @@ impl TrainerApp {
                     .child(preset_bar)
                     .child(attr_card)
                     .child(form_card)
+                    .child(role_card)
             }
 
             PlayerSubTab::Positions => {
@@ -3205,6 +3295,7 @@ impl TrainerApp {
         let unlim_coach = self.trainer.unlimited_coach_slots;
         let coach_5star = self.trainer.coach_market_5star;
         let inst_scout = self.trainer.instant_scout_enabled;
+        let lock_playtime = self.trainer.lock_playtime_happy_enabled;
 
         // 卡片 1：实时开关（点击即刻生效）
         let transfer_panel = panel("🔓 生涯实时开关（点击即刻生效，关闭即还原 — 无需额外点确认）")
@@ -3244,10 +3335,17 @@ impl TrainerApp {
                             this.report(r);
                             cx.notify();
                         }),
+                    ))
+                    .child(switch_btn("lock_playtime", "出场时间永远满意(不闹离队)", lock_playtime).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_lock_playtime_happy(!lock_playtime);
+                            this.report(r);
+                            cx.notify();
+                        }),
                     )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：人数扩充解除 52 人签约限制与自动裁员（排兵布阵表引擎硬上限仍为 52 格，超出球员在阵容中心）。",
+                "说明：「出场时间永远满意」开启后立即把当前全队出场时间满意度拉满并永久锁死，坐再久板凳也不发牢骚或申请转会；人数扩充解除 52 人签约限制与自动裁员。",
             ));
 
         // 卡片 2：我方全队批量直改（上方纯勾选，底部独立生效栏）
@@ -3454,8 +3552,63 @@ impl TrainerApp {
                     )),
             ));
 
+        // 卡片 2a：全队出场时间定位（球队角色）一键修改
+        let mut cm_role_row = row();
+        for &(rid, rname) in &SQUAD_ROLE_OPTIONS {
+            let lbl = if rid == 4 {
+                format!("{rid} {rname} (推荐)")
+            } else {
+                format!("{rid} {rname}")
+            };
+            cm_role_row = cm_role_row.child(
+                pos_radio(
+                    ElementId::NamedInteger("cm_srole".into(), rid as u64),
+                    lbl,
+                    self.career_squad_role_val == rid,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.career_squad_role_val = rid;
+                    cx.notify();
+                })),
+            );
+        }
+        let cm_role_summary = format!(
+            "将我方生涯全队球员的合同出场时间定位统一改为「{}」，并同步拉满出场时间满意度",
+            squad_role_name(self.career_squad_role_val)
+        );
+        let playtime_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x2f374a))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child("⏰ 全队出场时间定位修改（传奇球星太多时一键改「偶尔 / 轮换」）"),
+            )
+            .child(cm_role_row)
+            .child(action_footer(
+                cm_role_summary,
+                row().child(
+                    commit_btn("run_cm_srole", "✓ 立即生效：修改全队出场时间定位", true).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_live_squad_role(None, this.career_squad_role_val);
+                            this.report(r);
+                            cx.notify();
+                        },
+                    )),
+                ),
+            ));
+
         let batch_panel = panel("🏆 生涯模式纯内存批量强化（修改后保存存档即永久生效）")
             .child(div().text_sm().text_color(rgb(ACCENT)).child(cm_status))
+            .child(playtime_card)
             .child(squad_card)
             .child(club_card);
 
