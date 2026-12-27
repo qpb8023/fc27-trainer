@@ -590,17 +590,15 @@ pub fn set_live_squad_role_and_playtime(
                     if target_pid.is_some_and(|want| want != pid as u32) {
                         continue;
                     }
-                    // +0x1C SquadRoleMorale, +0x30 PlayTimeMorale(f32), +0x34 CombinedPlayTimeMorale, +0x38 RoleMorale(f32)
-                    let ok1 = p.write::<i32>(addr + 0x1C, 92).is_ok();
-                    let ok2 = p.write::<f32>(addr + 0x30, 92.0).is_ok();
-                    let ok3 = p.write::<i32>(addr + 0x34, 92).is_ok();
-                    let ok4 = p.write::<f32>(addr + 0x38, 92.0).is_ok();
-                    if let Ok(cur_ovr_m) = p.read::<i32>(addr + 0x2C) {
-                        if cur_ovr_m < 92 {
-                            let _ = p.write::<i32>(addr + 0x2C, 92);
-                        }
+                    // 全部 4 维士气 (+18 球队表现 / +1C 个人表现 / +20 薪资 / +24 年限 / +28 综合合同 / +30/+34/+38 出场时间)
+                    // 以及 +2C 综合士气 (球队总士气计算源头) 全部拉满至 92 (非常满意 Tier 4)
+                    let mut ok = true;
+                    for off in [0x18usize, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x34] {
+                        ok &= p.write::<i32>(addr + off, 92).is_ok();
                     }
-                    if ok1 && ok2 && ok3 && ok4 {
+                    ok &= p.write::<f32>(addr + 0x30, 92.0).is_ok();
+                    ok &= p.write::<f32>(addr + 0x38, 92.0).is_ok();
+                    if ok {
                         morale_cnt += 1;
                     }
                 }

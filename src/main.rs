@@ -3336,7 +3336,7 @@ impl TrainerApp {
                             cx.notify();
                         }),
                     ))
-                    .child(switch_btn("lock_playtime", "出场时间永远满意(不闹离队)", lock_playtime).on_click(
+                    .child(switch_btn("lock_playtime", "全队士气与出场时间永远拉满(不掉士气)", lock_playtime).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_lock_playtime_happy(!lock_playtime);
                             this.report(r);
@@ -3345,7 +3345,7 @@ impl TrainerApp {
                     )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：「出场时间永远满意」开启后立即把当前全队出场时间满意度拉满并永久锁死，坐再久板凳也不发牢骚或申请转会；人数扩充解除 52 人签约限制与自动裁员。",
+                "说明：「全队士气与出场时间永远拉满」会同时锁死球队表现、个人表现、合同与出场时间全部 4 维士气，无论玩多少场、坐板凳、低薪合同或不开发布会都不会掉球队士气；人数扩充解除 52 人签约限制与自动裁员。",
             ));
 
         // 卡片 2：我方全队批量直改（上方纯勾选，底部独立生效栏）

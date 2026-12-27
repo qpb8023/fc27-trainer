@@ -331,19 +331,15 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
-        // 自动检测 FC27.exe 是否残留上次未清理的「出场时间永远满意」补丁
+        // 自动检测 FC27.exe 是否残留上次未清理的「全队士气与出场时间锁满」补丁（兼容旧版仅 2 处补丁，自动升级至 7 处全锁）
         let pm1_addr = p.module_base + PMM_ROLE_MORALE1_RVA;
-        let pm2_addr = p.module_base + PMM_PLAYTIME_MORALE_RVA;
         let mut cur_pm1 = [0u8; 11];
+        let mut pre_morale_lock = false;
         if p.read_bytes(pm1_addr, &mut cur_pm1).is_ok() && cur_pm1 == PMM_RET_92_11 {
-            self.playtime_happy_state = Some(TransferUnlockState {
-                cave_addr: 0,
-                patches: vec![
-                    (pm1_addr, PMM_ROLE_MORALE1_ORIG.to_vec()),
-                    (pm2_addr, PMM_PLAYTIME_MORALE_ORIG.to_vec()),
-                ],
-            });
-            self.lock_playtime_happy_enabled = true;
+            pre_morale_lock = true;
+            for &(rva, orig) in PMM_ALL_MORALE_ORIG {
+                let _ = p.patch_code(p.module_base + rva, orig);
+            }
         }
         // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook：先恢复原始字节，稍后按残留开关用新版跳板重装（确保热更新后立即生效）
         let bw_eval_addr = p.module_base + BW_EVAL_RVA;
@@ -375,6 +371,9 @@ impl Trainer {
             if pre_frozen { " [检测到比赛时间已冻结，可随时解除]" } else { "" }
         );
         self.proc = Some(Arc::new(p));
+        if pre_morale_lock {
+            let _ = self.set_lock_playtime_happy(true);
+        }
         if pre_bw.0 || pre_bw.1 || pre_bw.2 {
             self.bw_no_cards = pre_bw.0;
             self.bw_no_fouls = pre_bw.1;
@@ -1884,10 +1883,17 @@ impl Trainer {
     }
 
     // ============================================================
-    // 16h. 生涯模式出场时间满意度锁定（不掉满意度 / 不闹离队）& 球队角色(出场时间定位)修改
-    //      - PMM::UpdateRoleMorale1 (0x7DF8220) & PMM::UpdatePlayTimeMorale (0x7DF6D80):
-    //        两处均直接返回 92.0f (非常满意 Tier 4，适配全 5 种球员性格)，跳过全部轮换/缺阵扣分与不满离队事件；
-    //        开启时同时立刻把当前阵容里所有球员的出场时间满意度拉满至 92，关闭时 100% 还原原版代码
+    // 16h. 生涯模式全队士气与出场时间永久锁满（不掉士气 / 不闹离队）& 球队角色(出场时间定位)修改
+    //      覆盖 PlayerMoraleManager (PMM) 全部 7 个结算函数（4 维子士气 + 综合士气）：
+    //        1. UpdateRoleMorale1      (0x7DF8220) -> 92.0f (球队角色)
+    //        2. UpdatePlayTimeMorale   (0x7DF6D80) -> 92.0f (出场时间)
+    //        3. ComputeTeamPerfMorale  (0x7DF86EC) -> 92    (球队表现)
+    //        4. ComputePlayerPerfMorale(0x7DF75B0) -> 92    (个人表现)
+    //        5. ComputeContractWage    (0x7DF8824) -> 92    (合同薪资)
+    //        6. ComputeContractLen     (0x7DF5E48) -> 92    (合同年限)
+    //        7. ComputeOverallMorale   (0x7DF6430) -> 92    (综合士气 / 球队总士气计算源头)
+    //      开启时立即把当前全队全部 9 项士气字段拉满至 92 (非常满意)，无论玩多少场都不掉球队士气；
+    //      关闭时 100% 精确还原全部 7 处原版代码。
     // ============================================================
     pub fn set_lock_playtime_happy(&mut self, on: bool) -> Result<String> {
         let p = self.proc()?;
@@ -1898,46 +1904,50 @@ impl Trainer {
                 }
             }
             self.lock_playtime_happy_enabled = false;
-            return Ok("已关闭「出场时间永远满意」，恢复原版出场时间满意度结算".into());
+            return Ok("已关闭「全队士气与出场时间永远拉满」，恢复原版士气与出场时间结算".into());
         }
 
-        let pm1_addr = p.module_base + PMM_ROLE_MORALE1_RVA;
-        let pm2_addr = p.module_base + PMM_PLAYTIME_MORALE_RVA;
         if self.playtime_happy_state.is_none() {
-            let mut cur1 = [0u8; 11];
-            let mut cur2 = [0u8; 10];
-            p.read_bytes(pm1_addr, &mut cur1)?;
-            p.read_bytes(pm2_addr, &mut cur2)?;
-            if cur1 != PMM_ROLE_MORALE1_ORIG && cur1 != PMM_RET_92_11 {
-                bail!("出场时间锁定点 1 ({pm1_addr:#X}) 字节不匹配: {cur1:02X?}");
+            let plan: &[(usize, &[u8], &[u8], &str)] = &[
+                (PMM_ROLE_MORALE1_RVA, &PMM_ROLE_MORALE1_ORIG, &PMM_RET_92_11, "球队角色"),
+                (PMM_PLAYTIME_MORALE_RVA, &PMM_PLAYTIME_MORALE_ORIG, &PMM_RET_92_10, "出场时间"),
+                (PMM_TEAM_PERF_RVA, &PMM_TEAM_PERF_ORIG, &PMM_RET_I32_92_10, "球队表现"),
+                (PMM_PLAYER_PERF_RVA, &PMM_PLAYER_PERF_ORIG, &PMM_RET_I32_92_10, "个人表现"),
+                (PMM_CONTRACT_WAGE_RVA, &PMM_CONTRACT_WAGE_ORIG, &PMM_RET_I32_92_7, "合同薪资"),
+                (PMM_CONTRACT_LEN_RVA, &PMM_CONTRACT_LEN_ORIG, &PMM_RET_I32_92_7, "合同年限"),
+                (PMM_OVERALL_MORALE_RVA, &PMM_OVERALL_MORALE_ORIG, &PMM_RET_I32_92_10, "综合士气"),
+            ];
+            for &(rva, orig, patch, label) in plan {
+                let addr = p.module_base + rva;
+                let mut cur = vec![0u8; orig.len()];
+                p.read_bytes(addr, &mut cur)?;
+                if cur.as_slice() != orig && cur.as_slice() != patch {
+                    bail!("士气锁定点「{label}」({addr:#X}) 字节不匹配: {cur:02X?}");
+                }
             }
-            if cur2 != PMM_PLAYTIME_MORALE_ORIG && cur2 != PMM_RET_92_10 {
-                bail!("出场时间锁定点 2 ({pm2_addr:#X}) 字节不匹配: {cur2:02X?}");
-            }
-            if cur1 != PMM_RET_92_11 {
-                p.patch_code(pm1_addr, &PMM_RET_92_11)?;
-            }
-            if cur2 != PMM_RET_92_10 {
-                if let Err(e) = p.patch_code(pm2_addr, &PMM_RET_92_10) {
-                    let _ = p.patch_code(pm1_addr, &PMM_ROLE_MORALE1_ORIG);
+            let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+            for &(rva, orig, patch, _) in plan {
+                let addr = p.module_base + rva;
+                if let Err(e) = p.patch_code(addr, patch) {
+                    for (ra, ro) in applied.into_iter().rev() {
+                        let _ = p.patch_code(ra, &ro);
+                    }
                     return Err(e);
                 }
+                applied.push((addr, orig.to_vec()));
             }
             self.playtime_happy_state = Some(TransferUnlockState {
                 cave_addr: 0,
-                patches: vec![
-                    (pm1_addr, PMM_ROLE_MORALE1_ORIG.to_vec()),
-                    (pm2_addr, PMM_PLAYTIME_MORALE_ORIG.to_vec()),
-                ],
+                patches: applied,
             });
         }
         self.lock_playtime_happy_enabled = true;
 
         let note = match set_live_squad_role_and_playtime(&p, None, None, true) {
-            Ok((_, m_cnt)) if m_cnt > 0 => format!("已立即将当前全队 {m_cnt} 名球员的出场时间满意度拉满至非常满意"),
-            _ => "已预开启，载入生涯存档后全队球员出场时间将永远保持满意".into(),
+            Ok((_, m_cnt)) if m_cnt > 0 => format!("已立即将当前全队 {m_cnt} 名球员的全部 4 维士气与球队总士气拉满至非常满意"),
+            _ => "已预开启，载入生涯存档后全队士气与出场时间将永远锁满".into(),
         };
-        Ok(format!("😊 出场时间永远满意已开启！{note}（传奇再多坐板凳也不会掉满意度或闹离队）"))
+        Ok(format!("😊 全队士气与出场时间永远拉满已开启！{note}（玩再多局、坐板凳、低薪合同或不开发布会都不会掉士气）"))
     }
 
     pub fn read_live_squad_role(&self, player_id: u32) -> Option<u8> {
@@ -2835,14 +2845,34 @@ const BW_FOUL_ORIG: [u8; 11] = [0x44, 0x38, 0x7D, 0x67, 0x75, 0x11, 0xC4, 0xC1, 
 const BW_PRE_RVA: usize = 0x206_F2C3;
 const BW_PRE_ORIG: [u8; 10] = [0xC5, 0x78, 0x2F, 0x0F, 0x0F, 0x86, 0x66, 0x03, 0x00, 0x00];
 
-// 生涯模式出场时间满意度锁定 (PMM::UpdateRoleMorale1 @ 0x7DF8220 & PMM::UpdatePlayTimeMorale @ 0x7DF6D80)
-// 10/11 字节原地返回 92.0f (0x42B80000)，零代码洞、零寄存器破坏、关闭 100% 还原
+// 生涯模式全维度士气与出场时间永久锁满 (PlayerMoraleManager 全部 7 处结算函数，原地返回 92 / 92.0f)
 const PMM_ROLE_MORALE1_RVA: usize = 0x7DF_8220;
 const PMM_PLAYTIME_MORALE_RVA: usize = 0x7DF_6D80;
+const PMM_TEAM_PERF_RVA: usize = 0x7DF_86EC;
+const PMM_PLAYER_PERF_RVA: usize = 0x7DF_75B0;
+const PMM_CONTRACT_WAGE_RVA: usize = 0x7DF_8824;
+const PMM_CONTRACT_LEN_RVA: usize = 0x7DF_5E48;
+const PMM_OVERALL_MORALE_RVA: usize = 0x7DF_6430;
 const PMM_ROLE_MORALE1_ORIG: [u8; 11] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x8B, 0xD1, 0x4D, 0x85, 0xC9];
 const PMM_PLAYTIME_MORALE_ORIG: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10];
+const PMM_TEAM_PERF_ORIG: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10];
+const PMM_PLAYER_PERF_ORIG: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10];
+const PMM_CONTRACT_WAGE_ORIG: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18];
+const PMM_CONTRACT_LEN_ORIG: [u8; 7] = [0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10];
+const PMM_OVERALL_MORALE_ORIG: [u8; 10] = [0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C, 0x24, 0x20];
 const PMM_RET_92_10: [u8; 10] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3];
 const PMM_RET_92_11: [u8; 11] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3, 0x90];
+const PMM_RET_I32_92_7: [u8; 7] = [0xB8, 0x5C, 0x00, 0x00, 0x00, 0xC3, 0x90];
+const PMM_RET_I32_92_10: [u8; 10] = [0xB8, 0x5C, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90, 0x90];
+const PMM_ALL_MORALE_ORIG: &[(usize, &[u8])] = &[
+    (PMM_ROLE_MORALE1_RVA, &PMM_ROLE_MORALE1_ORIG),
+    (PMM_PLAYTIME_MORALE_RVA, &PMM_PLAYTIME_MORALE_ORIG),
+    (PMM_TEAM_PERF_RVA, &PMM_TEAM_PERF_ORIG),
+    (PMM_PLAYER_PERF_RVA, &PMM_PLAYER_PERF_ORIG),
+    (PMM_CONTRACT_WAGE_RVA, &PMM_CONTRACT_WAGE_ORIG),
+    (PMM_CONTRACT_LEN_RVA, &PMM_CONTRACT_LEN_ORIG),
+    (PMM_OVERALL_MORALE_RVA, &PMM_OVERALL_MORALE_ORIG),
+];
 
 // Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
 const BUS_HOOK_SIG: &str =

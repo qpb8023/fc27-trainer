@@ -53,7 +53,7 @@ Organized into 4 focused sub-tabs (**Stats & Form / Positions / PlayStyles / Sav
   - Expand squad size limit (`52 → 200` players without forced releases)
   - Unlimited coach slots (`99`) and 5★ expert coach market
   - Instant full scouting knowledge on all players for immediate contract talks
-  - **Always Happy with Playing Time (No Transfer Requests)**: Immediately maxes and locks playing-time satisfaction so benched stars and Icons never complain or ask to leave
+  - **Always Max Team Morale & Playing Time (Never Drops)**: Immediately maxes and locks all 4 morale pillars (team performance, player performance, contract, playing time) plus overall morale so team morale never drops across matches
 - **Squad Roles & Batch Boosts**: Change your entire squad's playing-time role (**Crucial / Important / Rotation / Sporadic / Prospect**) in one click; auto-detects your Career squad and youth academy for one-click max form/morale/match XP/fitness, injury healing, anti-aging, 5★/5★, Role `++`, 99 Potential/Attributes, Youth Academy 99 Potential, and maxed club ratings.
 
 ### 5. ⌨ In-Game Hotkeys
