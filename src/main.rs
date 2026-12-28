@@ -3454,6 +3454,7 @@ impl TrainerApp {
         let unlim_coach = self.trainer.unlimited_coach_slots;
         let coach_5star = self.trainer.coach_market_5star;
         let inst_scout = self.trainer.instant_scout_enabled;
+        let unlock_contract = self.trainer.unlock_contract_renewal_enabled;
 
         // 卡片 1：实时开关（点击即刻生效）
         let transfer_panel = panel("🔓 生涯实时开关（点击即刻生效，关闭即还原 — 无需额外点确认）")
@@ -3462,6 +3463,13 @@ impl TrainerApp {
                     .child(switch_btn("unlock_xfer", "去掉转会限制 + 兴趣极高", unlock_xfer).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_unlock_transfers(!unlock_xfer);
+                            this.report(r);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch_btn("unlock_contract", "随时续约合同(无视无意谈判与冷却)", unlock_contract).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_unlock_contract_renewal(!unlock_contract);
                             this.report(r);
                             cx.notify();
                         }),
@@ -3496,7 +3504,7 @@ impl TrainerApp {
                     )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：人数扩充解除 52 人签约限制与自动裁员（排兵布阵表引擎硬上限仍为 52 格，超出球员在阵容中心）。",
+                "说明：「随时续约合同」可立刻解除「目前无意进行合同谈判」、180 天刚续约冷却与申请离队限制；人数扩充解除 52 人签约限制与自动裁员。",
             ));
 
         // 卡片 1b：7 项士气实时监测 & 拆分独立修改 / 锁定面板

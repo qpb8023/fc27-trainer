@@ -97,6 +97,8 @@ pub struct Trainer {
     coach_5star_state: Option<TransferUnlockState>,
     // 生涯模式转会名单 / 全球员瞬间探查完毕 Hook
     instant_scout_state: Option<TransferUnlockState>,
+    // 生涯模式随时续约合同补丁 (解除「无意进行合同谈判」白名单 + 180 天续约冷却 + 谈判失败冷却)
+    contract_renewal_state: Option<TransferUnlockState>,
     // 生涯模式 7 项独立士气锁定补丁备份 (与 ALL_MORALE_PILLARS 0..7 一一对应)
     morale_lock_states: [Option<(usize, Vec<u8>)>; 7],
     // 局内黑哨特权 Hook (我方犯规不吃牌 / 我方犯规不吹哨 / 对面禁区内一碰就点球)
@@ -134,6 +136,7 @@ pub struct Trainer {
     pub unlimited_coach_slots: bool,
     pub coach_market_5star: bool,
     pub instant_scout_enabled: bool,
+    pub unlock_contract_renewal_enabled: bool,
     /// 7 项独立士气锁定开关状态 (顺序对应 ALL_MORALE_PILLARS)
     pub morale_locks: [bool; 7],
     pub no_kick_error: bool,
@@ -163,6 +166,7 @@ impl Trainer {
             coach_slots_state: None,
             coach_5star_state: None,
             instant_scout_state: None,
+            contract_renewal_state: None,
             morale_lock_states: std::array::from_fn(|_| None),
             black_whistle_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
@@ -190,6 +194,7 @@ impl Trainer {
             unlimited_coach_slots: false,
             coach_market_5star: false,
             instant_scout_enabled: false,
+            unlock_contract_renewal_enabled: false,
             morale_locks: [false; 7],
             no_kick_error: false,
             force_shot_side: -2,
@@ -334,6 +339,21 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的「随时续约合同」补丁
+        let cr_addr = p.module_base + CONTRACT_CAN_RENEG_RVA;
+        let mut cur_cr = [0u8; 7];
+        if p.read_bytes(cr_addr, &mut cur_cr).is_ok() && cur_cr == CONTRACT_CAN_RENEG_PATCH {
+            self.contract_renewal_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: vec![
+                    (p.module_base + CONTRACT_CAN_RENEG_RVA, CONTRACT_CAN_RENEG_ORIG.to_vec()),
+                    (p.module_base + CONTRACT_ALLOWED_RVA, CONTRACT_ALLOWED_ORIG.to_vec()),
+                    (p.module_base + CONTRACT_FLAG80_RVA, CONTRACT_FLAG80_ORIG.to_vec()),
+                    (p.module_base + CONTRACT_FLAG100_RVA, CONTRACT_FLAG100_ORIG.to_vec()),
+                ],
+            });
+            self.unlock_contract_renewal_enabled = true;
+        }
         // 逐项自动检测 FC27.exe 是否残留上次未清理的 7 项士气锁定补丁
         for pillar in ALL_MORALE_PILLARS {
             let idx = pillar.index();
@@ -405,6 +425,7 @@ impl Trainer {
         let _ = self.set_unlimited_coach_slots(false);
         let _ = self.set_coach_market_5star(false);
         let _ = self.set_instant_scout(false);
+        let _ = self.set_unlock_contract_renewal(false);
         let _ = self.set_all_morale_locks(false);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
@@ -1884,6 +1905,59 @@ impl Trainer {
     }
 
     // ============================================================
+    // 16g2. 生涯模式随时续约合同（无视「目前无意进行合同谈判」/ 180 天续约冷却 / 谈判失败冷却）
+    //       - CanRenegotiateContract  (0x7ECAF90): 直接返回 0 (允许谈判)，跳过无意谈判(7)/刚刚续约(1)/请求离队(6)全部拦截
+    //       - IsContractRenewalAllowed(0x7EDD5CC): 直接返回 true，绕过 mContractRenewalAllowedPlayers 白名单限制
+    //       - PlayerStatus bit 0x80   (0x7F2F2DF) & bit 0x100 (0x7F2F442): 不再标记近期续约/谈判冷却拦截位
+    // ============================================================
+    pub fn set_unlock_contract_renewal(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.contract_renewal_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+            }
+            self.unlock_contract_renewal_enabled = false;
+            return Ok("已关闭「随时续约合同」，恢复原版合同谈判冷却与意愿限制".into());
+        }
+
+        if self.contract_renewal_state.is_none() {
+            let plan: &[(usize, &[u8], &[u8], &str)] = &[
+                (CONTRACT_CAN_RENEG_RVA, &CONTRACT_CAN_RENEG_ORIG, &CONTRACT_CAN_RENEG_PATCH, "CanRenegotiateContract"),
+                (CONTRACT_ALLOWED_RVA, &CONTRACT_ALLOWED_ORIG, &CONTRACT_ALLOWED_PATCH, "IsContractRenewalAllowed"),
+                (CONTRACT_FLAG80_RVA, &CONTRACT_FLAG80_ORIG, &NOP_7, "StatusFlagRecentlyNegotiated"),
+                (CONTRACT_FLAG100_RVA, &CONTRACT_FLAG100_ORIG, &NOP_7, "StatusFlagNegotiationCooldown"),
+            ];
+            for &(rva, orig, patch, label) in plan {
+                let addr = p.module_base + rva;
+                let mut cur = vec![0u8; orig.len()];
+                p.read_bytes(addr, &mut cur)?;
+                if cur.as_slice() != orig && cur.as_slice() != patch {
+                    bail!("随时续约补丁点「{label}」({addr:#X}) 字节不匹配: {cur:02X?}");
+                }
+            }
+            let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+            for &(rva, orig, patch, _) in plan {
+                let addr = p.module_base + rva;
+                if let Err(e) = p.patch_code(addr, patch) {
+                    for (ra, ro) in applied.into_iter().rev() {
+                        let _ = p.patch_code(ra, &ro);
+                    }
+                    return Err(e);
+                }
+                applied.push((addr, orig.to_vec()));
+            }
+            self.contract_renewal_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: applied,
+            });
+        }
+        self.unlock_contract_renewal_enabled = true;
+        Ok("📝 随时续约合同已开启！已解除「无意进行合同谈判」、180 天续约冷却与离队申请拦截，切一下球员界面即可随时与任意本队球员谈判续约".into())
+    }
+
+    // ============================================================
     // 16h. 生涯模式 7 项独立士气读写与锁定 & 球队角色(出场时间定位)修改
     //      7 项均可独立开关锁定、独立单次修改任意值、并实时读取全队与单人当前数值：
     //        0. 球队表现 (0x7DF86EC -> 92)
@@ -2921,6 +2995,19 @@ const BW_FOUL_RVA: usize = 0x6A2_E25D;
 const BW_FOUL_ORIG: [u8; 11] = [0x44, 0x38, 0x7D, 0x67, 0x75, 0x11, 0xC4, 0xC1, 0x7A, 0x10, 0x06];
 const BW_PRE_RVA: usize = 0x206_F2C3;
 const BW_PRE_ORIG: [u8; 10] = [0xC5, 0x78, 0x2F, 0x0F, 0x0F, 0x86, 0x66, 0x03, 0x00, 0x00];
+
+// 生涯模式随时续约合同补丁 (解除「无意进行合同谈判」白名单与 180 天冷却)
+const CONTRACT_CAN_RENEG_RVA: usize = 0x7EC_AF90;
+const CONTRACT_CAN_RENEG_ORIG: [u8; 7] = [0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08];
+const CONTRACT_CAN_RENEG_PATCH: [u8; 7] = [0x31, 0xC0, 0xC3, 0x90, 0x90, 0x90, 0x90]; // xor eax, eax; ret
+const CONTRACT_ALLOWED_RVA: usize = 0x7ED_D5CC;
+const CONTRACT_ALLOWED_ORIG: [u8; 7] = [0x4C, 0x8B, 0x81, 0x68, 0x03, 0x00, 0x00];
+const CONTRACT_ALLOWED_PATCH: [u8; 7] = [0xB0, 0x01, 0xC3, 0x90, 0x90, 0x90, 0x90]; // mov al, 1; ret
+const CONTRACT_FLAG80_RVA: usize = 0x7F2_F2DF;
+const CONTRACT_FLAG80_ORIG: [u8; 7] = [0x48, 0x81, 0x0F, 0x80, 0x00, 0x00, 0x00];
+const CONTRACT_FLAG100_RVA: usize = 0x7F2_F442;
+const CONTRACT_FLAG100_ORIG: [u8; 7] = [0x48, 0x81, 0x0F, 0x00, 0x01, 0x00, 0x00];
+const NOP_7: [u8; 7] = [0x90; 7];
 
 // 生涯模式全维度士气与出场时间永久锁满 (PlayerMoraleManager 全部 7 处结算函数，原地返回 92 / 92.0f)
 const PMM_ROLE_MORALE1_RVA: usize = 0x7DF_8220;

@@ -50,6 +50,7 @@ Organized into 4 focused sub-tabs (**Stats & Form / Positions / PlayStyles / Sav
 ### 4. 🏆 Career Mode
 - **Instant Rule Switches (toggle on to activate, toggle off to restore)**:
   - Remove transfer/signing restrictions and maximize player interest for your club (sign Icons and superstars even in lower leagues)
+  - **Always Willing to Renew Contract**: Removes "not willing to negotiate a contract", 180-day renewal cooldown, and move-request blocks so you can renew any squad player anytime
   - Expand squad size limit (`52 → 200` players without forced releases)
   - Unlimited coach slots (`99`) and 5★ expert coach market
   - Instant full scouting knowledge on all players for immediate contract talks
