@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tdb::{
     squad_role_name, CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, SavedEditsFile,
-    FREE_AGENTS_TEAM_ID, SQUAD_ROLE_OPTIONS,
+    SquadMoraleSummary, ALL_MORALE_PILLARS, FREE_AGENTS_TEAM_ID, SQUAD_ROLE_OPTIONS,
 };
 use trainer::{beep, HotkeyPoller, Trainer};
 
@@ -162,6 +162,8 @@ struct TrainerApp {
     active_category: SharedString,
     // 生涯模式页状态 (纯内存直改)
     career: CareerBatchWrite,
+    squad_morale: Option<SquadMoraleSummary>,
+    morale_write_target: i32, // 单次写入目标士气值 (20 / 50 / 75 / 92)
 }
 
 impl TrainerApp {
@@ -330,6 +332,8 @@ impl TrainerApp {
                 youth_potential_99: false,
                 boost_club_rating: false,
             },
+            squad_morale: None,
+            morale_write_target: 92,
         }
     }
 
@@ -976,9 +980,13 @@ impl TrainerApp {
             self.match_status = "等待 FC27.exe 启动 (自动连接中)...".into();
             self.human_teams.clear();
             self.cpu_difficulty = -1;
+            self.squad_morale = None;
         } else {
             self.trainer.sync_match_rules();
             self.cpu_difficulty = self.trainer.read_cpu_difficulty().unwrap_or(-1);
+            if self.tab == Tab::Career || self.squad_morale.is_none() {
+                self.squad_morale = self.trainer.read_live_squad_morale();
+            }
             if let Some(info) = self.trainer.read_match_info() {
                 self.human_teams = info.human_teams.clone();
                 self.match_status = info.format_summary().into();
@@ -991,6 +999,18 @@ impl TrainerApp {
 }
 
 // ---------------- UI 小部件 ----------------
+fn morale_color_and_tag(v: f32) -> (u32, &'static str) {
+    if v >= 80.0 {
+        (ACCENT, "非常满意")
+    } else if v >= 60.0 {
+        (0x52c41a, "满意")
+    } else if v >= 45.0 {
+        (GOLD, "一般")
+    } else {
+        (DANGER, "偏低")
+    }
+}
+
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     let (bg, fg) = if active { (ACCENT, 0x0b0d10) } else { (BTN, TEXT) };
     div()
@@ -2913,6 +2933,144 @@ impl TrainerApp {
                         ),
                     ));
 
+                // 卡片 4：该球员 7 项实时士气展示与逐项独立修改
+                let live_pl_morale = if cur_pid > 0 {
+                    self.trainer.read_live_player_morale(cur_pid)
+                } else {
+                    None
+                };
+                let target_v = self.morale_write_target;
+                let mut pl_tgt_row = row()
+                    .child(div().text_xs().text_color(rgb(DIM)).child("单次写入目标值："));
+                for &(tv, tlbl) in &[(20, "20 极低"), (50, "50 一般"), (75, "75 满意"), (92, "92 非常满意")] {
+                    pl_tgt_row = pl_tgt_row.child(
+                        pos_radio(
+                            ElementId::NamedInteger("pl_mtgt".into(), tv as u64),
+                            tlbl,
+                            target_v == tv,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.morale_write_target = tv;
+                            cx.notify();
+                        })),
+                    );
+                }
+                pl_tgt_row = pl_tgt_row.child(
+                    commit_btn(
+                        "pl_m_all",
+                        format!("✓ 写入该球员全部 7 项 ({target_v})"),
+                        live_pl_morale.is_some(),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let pid = this.player_id();
+                        let r = this
+                            .trainer
+                            .write_live_morale_pillar(Some(pid), None, this.morale_write_target);
+                        this.report(r);
+                        this.squad_morale = this.trainer.read_live_squad_morale();
+                        cx.notify();
+                    })),
+                );
+
+                let mut pl_morale_rows = div().flex().flex_col().gap_1p5();
+                if let Some(snap) = live_pl_morale {
+                    for pillar in ALL_MORALE_PILLARS {
+                        let idx = pillar.index();
+                        let val = snap.values[idx];
+                        let (col, tag) = morale_color_and_tag(val);
+                        pl_morale_rows = pl_morale_rows.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_sm()
+                                .bg(rgb(CARD))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(TEXT))
+                                                .child(format!("{}. {}", idx + 1, pillar.label())),
+                                        )
+                                        .child(div().text_xs().text_color(rgb(DIM)).child(pillar.desc())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(rgb(BG))
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(col))
+                                                .child(format!("{val:.1} · {tag}")),
+                                        )
+                                        .child(
+                                            button(
+                                                ElementId::NamedInteger("pl_m_set".into(), idx as u64),
+                                                format!("⚡ 写入 {target_v}"),
+                                                false,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    let pid = this.player_id();
+                                                    let r = this.trainer.write_live_morale_pillar(
+                                                        Some(pid),
+                                                        Some(pillar),
+                                                        this.morale_write_target,
+                                                    );
+                                                    this.report(r);
+                                                    this.squad_morale =
+                                                        this.trainer.read_live_squad_morale();
+                                                    cx.notify();
+                                                },
+                                            )),
+                                        ),
+                                ),
+                        );
+                    }
+                } else {
+                    pl_morale_rows = pl_morale_rows.child(div().text_xs().text_color(rgb(DIM)).child(
+                        "当前未选中我方生涯一线队球员（载入生涯存档并选中本队球员后，自动展示全部 7 项实时士气并支持逐项修改）",
+                    ));
+                }
+
+                let pl_morale_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(0x2f374a))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("4. 该球员 7 项实时士气查看与逐项独立修改"),
+                    )
+                    .child(pl_tgt_row)
+                    .child(pl_morale_rows);
+
                 div()
                     .flex()
                     .flex_col()
@@ -2921,6 +3079,7 @@ impl TrainerApp {
                     .child(attr_card)
                     .child(form_card)
                     .child(role_card)
+                    .child(pl_morale_card)
             }
 
             PlayerSubTab::Positions => {
@@ -3295,7 +3454,6 @@ impl TrainerApp {
         let unlim_coach = self.trainer.unlimited_coach_slots;
         let coach_5star = self.trainer.coach_market_5star;
         let inst_scout = self.trainer.instant_scout_enabled;
-        let lock_playtime = self.trainer.lock_playtime_happy_enabled;
 
         // 卡片 1：实时开关（点击即刻生效）
         let transfer_panel = panel("🔓 生涯实时开关（点击即刻生效，关闭即还原 — 无需额外点确认）")
@@ -3335,18 +3493,201 @@ impl TrainerApp {
                             this.report(r);
                             cx.notify();
                         }),
-                    ))
-                    .child(switch_btn("lock_playtime", "全队士气与出场时间永远拉满(不掉士气)", lock_playtime).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            let r = this.trainer.set_lock_playtime_happy(!lock_playtime);
-                            this.report(r);
-                            cx.notify();
-                        }),
                     )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：「全队士气与出场时间永远拉满」会同时锁死球队表现、个人表现、合同与出场时间全部 4 维士气，无论玩多少场、坐板凳、低薪合同或不开发布会都不会掉球队士气；人数扩充解除 52 人签约限制与自动裁员。",
+                "说明：人数扩充解除 52 人签约限制与自动裁员（排兵布阵表引擎硬上限仍为 52 格，超出球员在阵容中心）。",
             ));
+
+        // 卡片 1b：7 项士气实时监测 & 拆分独立修改 / 锁定面板
+        let all_locked = self.trainer.all_morale_locked();
+        let any_locked = self.trainer.any_morale_locked();
+        let locked_cnt = self.trainer.morale_locks.iter().filter(|&&b| b).count();
+        let target_v = self.morale_write_target;
+        let morale_hdr_text = match self.squad_morale {
+            Some(ref sm) => format!(
+                "已实时读取我方全队 {} 名球员的 7 项士气（已锁定 {locked_cnt}/7 项）",
+                sm.player_count
+            ),
+            None => format!("尚未检测到生涯存档士气数据（载入生涯存档后点刷新即可展示，已预锁 {locked_cnt}/7 项）"),
+        };
+
+        let morale_top_row = row()
+            .child(
+                switch_btn(
+                    "morale_lock_all",
+                    if all_locked { "🔒 全部 7 项已锁满" } else { "🔒 一键全锁 7 项" },
+                    all_locked,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let r = this.trainer.set_all_morale_locks(!all_locked);
+                    this.report(r);
+                    this.squad_morale = this.trainer.read_live_squad_morale();
+                    cx.notify();
+                })),
+            )
+            .child(
+                danger_button("morale_unlock_all", "🔓 全部解锁还原", any_locked).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        let r = this.trainer.set_all_morale_locks(false);
+                        this.report(r);
+                        this.squad_morale = this.trainer.read_live_squad_morale();
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(button("morale_refresh", "🔄 刷新实时数值", false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.squad_morale = this.trainer.read_live_squad_morale();
+                    match this.squad_morale {
+                        Some(sm) => this.push_log(format!(
+                            "🔄 已刷新全队 {} 人 7 项士气：球队表现 {:.1} / 个人表现 {:.1} / 薪资 {:.1} / 年限 {:.1} / 角色 {:.1} / 出场 {:.1} / 综合 {:.1}",
+                            sm.player_count,
+                            sm.avg[0], sm.avg[1], sm.avg[2], sm.avg[3], sm.avg[4], sm.avg[5], sm.avg[6]
+                        )),
+                        None => this.push_log("⚠️ 未检测到生涯实时士气（请确认已载入生涯模式存档）"),
+                    }
+                    cx.notify();
+                },
+            )));
+
+        let mut morale_tgt_row = row()
+            .child(div().text_xs().text_color(rgb(DIM)).child("单次写入目标值："));
+        for &(tv, tlbl) in &[(20, "20 极低"), (50, "50 一般"), (75, "75 满意"), (92, "92 非常满意")] {
+            morale_tgt_row = morale_tgt_row.child(
+                pos_radio(
+                    ElementId::NamedInteger("cm_mtgt".into(), tv as u64),
+                    tlbl,
+                    target_v == tv,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.morale_write_target = tv;
+                    cx.notify();
+                })),
+            );
+        }
+        morale_tgt_row = morale_tgt_row.child(
+            commit_btn("morale_write_all", format!("⚡ 一键写入全部 7 项 ({target_v})"), true).on_click(
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    let r = this
+                        .trainer
+                        .write_live_morale_pillar(None, None, this.morale_write_target);
+                    this.report(r);
+                    this.squad_morale = this.trainer.read_live_squad_morale();
+                    cx.notify();
+                }),
+            ),
+        );
+
+        let mut morale_rows = div().flex().flex_col().gap_1p5();
+        for pillar in ALL_MORALE_PILLARS {
+            let idx = pillar.index();
+            let is_locked = self.trainer.morale_locks[idx];
+            let val_badge = match self.squad_morale {
+                Some(ref sm) => {
+                    let avg = sm.avg[idx];
+                    let mn = sm.min[idx];
+                    let mx = sm.max[idx];
+                    let (col, tag) = morale_color_and_tag(avg);
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(rgb(CARD))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(col))
+                                .child(format!("均值 {avg:.1} · {tag}")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .child(format!("(最低 {mn:.0} ~ 最高 {mx:.0})")),
+                        )
+                }
+                None => div().text_xs().text_color(rgb(DIM)).child("未载入生涯存档"),
+            };
+
+            morale_rows = morale_rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(rgb(BG))
+                    .border_1()
+                    .border_color(rgb(if is_locked { ACCENT } else { 0x2f374a }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w(px(88.))
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{}. {}", idx + 1, pillar.label())),
+                            )
+                            .child(div().text_xs().text_color(rgb(DIM)).child(pillar.desc()))
+                            .child(val_badge),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                button(
+                                    ElementId::NamedInteger("m_wr".into(), idx as u64),
+                                    format!("⚡ 写入 {target_v}"),
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let r = this.trainer.write_live_morale_pillar(
+                                        None,
+                                        Some(pillar),
+                                        this.morale_write_target,
+                                    );
+                                    this.report(r);
+                                    this.squad_morale = this.trainer.read_live_squad_morale();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                switch_btn(
+                                    ElementId::NamedInteger("m_lk".into(), idx as u64),
+                                    "锁满 92",
+                                    is_locked,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    let r = this.trainer.set_morale_pillar_lock(pillar, !is_locked);
+                                    this.report(r);
+                                    this.squad_morale = this.trainer.read_live_squad_morale();
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
+        }
+
+        let morale_panel = panel("😊 7 项士气实时监测 & 拆分修改（球队表现 / 个人表现 / 合同薪资 / 合同年限 / 球队角色 / 出场时间 / 综合士气）")
+            .child(div().text_xs().text_color(rgb(ACCENT)).child(morale_hdr_text))
+            .child(morale_top_row)
+            .child(morale_tgt_row)
+            .child(morale_rows);
 
         // 卡片 2：我方全队批量直改（上方纯勾选，底部独立生效栏）
         let c = &self.career;
@@ -3612,7 +3953,13 @@ impl TrainerApp {
             .child(squad_card)
             .child(club_card);
 
-        div().flex().flex_col().gap_3().child(transfer_panel).child(batch_panel)
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(transfer_panel)
+            .child(morale_panel)
+            .child(batch_panel)
     }
 
     fn render_log_tab(&self, cx: &mut Context<Self>) -> Div {

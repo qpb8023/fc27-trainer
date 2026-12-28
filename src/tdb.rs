@@ -505,6 +505,262 @@ pub fn squad_role_name(role: u8) -> &'static str {
         .unwrap_or("未知")
 }
 
+/// 生涯模式 7 项独立士气维度（对应 PlayerMoraleManager 的 7 个独立结算点与实时字段）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoralePillar {
+    TeamPerf = 0,     // +0x18 球队表现 (i32)
+    PlayerPerf = 1,   // +0x1C 个人表现 (i32)
+    ContractWage = 2, // +0x20 合同薪资 (i32)
+    ContractLen = 3,  // +0x24 合同年限 (i32)
+    SquadRole = 4,    // +0x38 球队角色 (f32)
+    PlayTime = 5,     // +0x30 出场时间 (f32)
+    Overall = 6,      // +0x2C 综合士气 (i32，汇总决定球队总士气)
+}
+
+pub const ALL_MORALE_PILLARS: [MoralePillar; 7] = [
+    MoralePillar::TeamPerf,
+    MoralePillar::PlayerPerf,
+    MoralePillar::ContractWage,
+    MoralePillar::ContractLen,
+    MoralePillar::SquadRole,
+    MoralePillar::PlayTime,
+    MoralePillar::Overall,
+];
+
+impl MoralePillar {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TeamPerf => "球队表现",
+            Self::PlayerPerf => "个人表现",
+            Self::ContractWage => "合同薪资",
+            Self::ContractLen => "合同年限",
+            Self::SquadRole => "球队角色",
+            Self::PlayTime => "出场时间",
+            Self::Overall => "综合士气",
+        }
+    }
+
+    pub const fn desc(self) -> &'static str {
+        match self {
+            Self::TeamPerf => "近期战绩与排名满意度",
+            Self::PlayerPerf => "个人赛后评分满意度",
+            Self::ContractWage => "当前周薪待遇满意度",
+            Self::ContractLen => "合同剩余年限满意度",
+            Self::SquadRole => "球队角色定位契合度",
+            Self::PlayTime => "实际出场时间满意度",
+            Self::Overall => "最终总士气(决定球队士气)",
+        }
+    }
+}
+
+/// 单个球员实时 7 项士气快照 (顺序与 ALL_MORALE_PILLARS 一一对应)
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerMoraleSnapshot {
+    pub values: [f32; 7],
+}
+
+/// 当前生涯全队实时 7 项士气汇总 (均值 / 最低 / 最高)
+#[derive(Debug, Clone, Copy)]
+pub struct SquadMoraleSummary {
+    pub player_count: usize,
+    pub avg: [f32; 7],
+    pub min: [f32; 7],
+    pub max: [f32; 7],
+}
+
+fn decode_pmm_entry_7(entry: &[u8]) -> [f32; 7] {
+    let i32_at = |off: usize| i32::from_le_bytes(entry[off..off + 4].try_into().unwrap()) as f32;
+    let f32_at = |off: usize| f32::from_le_bytes(entry[off..off + 4].try_into().unwrap());
+    [
+        i32_at(0x18), // 0: 球队表现
+        i32_at(0x1C), // 1: 个人表现
+        i32_at(0x20), // 2: 合同薪资
+        i32_at(0x24), // 3: 合同年限
+        f32_at(0x38), // 4: 球队角色
+        f32_at(0x30), // 5: 出场时间
+        i32_at(0x2C), // 6: 综合士气
+    ]
+}
+
+/// 读取当前生涯全队 7 项实时士气统计 (均值 / 最低 / 最高)
+pub fn read_live_squad_morale(p: &GameProcess) -> Option<SquadMoraleSummary> {
+    let cm = CareerLiveManagers::resolve(p)?;
+    let pmm = cm.morale_mgr?;
+    let beg = p.read::<u64>(pmm + 0x528).ok()?;
+    let end = p.read::<u64>(pmm + 0x530).ok()?;
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) > 256 * 0x60 {
+        return None;
+    }
+    let n = ((end - beg) as usize) / 0x60;
+    if n == 0 {
+        return None;
+    }
+    let mut raw = vec![0u8; n * 0x60];
+    p.read_bytes(beg as usize, &mut raw).ok()?;
+    let mut sum = [0.0f64; 7];
+    let mut min_v = [f32::INFINITY; 7];
+    let mut max_v = [f32::NEG_INFINITY; 7];
+    let mut cnt = 0usize;
+    for i in 0..n {
+        let e = &raw[i * 0x60..(i + 1) * 0x60];
+        let pid = i32::from_le_bytes(e[0..4].try_into().unwrap());
+        if pid <= 0 {
+            continue;
+        }
+        let vals = decode_pmm_entry_7(e);
+        for k in 0..7 {
+            let v = vals[k].clamp(0.0, 120.0);
+            sum[k] += v as f64;
+            if v < min_v[k] {
+                min_v[k] = v;
+            }
+            if v > max_v[k] {
+                max_v[k] = v;
+            }
+        }
+        cnt += 1;
+    }
+    if cnt == 0 {
+        return None;
+    }
+    let mut avg = [0.0f32; 7];
+    for k in 0..7 {
+        avg[k] = (sum[k] / cnt as f64) as f32;
+    }
+    Some(SquadMoraleSummary {
+        player_count: cnt,
+        avg,
+        min: min_v,
+        max: max_v,
+    })
+}
+
+/// 读取单个球员当前的 7 项实时士气值
+pub fn read_live_player_morale(p: &GameProcess, player_id: u32) -> Option<PlayerMoraleSnapshot> {
+    let cm = CareerLiveManagers::resolve(p)?;
+    let pmm = cm.morale_mgr?;
+    let beg = p.read::<u64>(pmm + 0x528).ok()?;
+    let end = p.read::<u64>(pmm + 0x530).ok()?;
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) > 256 * 0x60 {
+        return None;
+    }
+    let n = ((end - beg) as usize) / 0x60;
+    let mut raw = vec![0u8; n * 0x60];
+    p.read_bytes(beg as usize, &mut raw).ok()?;
+    for i in 0..n {
+        let e = &raw[i * 0x60..(i + 1) * 0x60];
+        let pid = i32::from_le_bytes(e[0..4].try_into().unwrap());
+        if pid > 0 && pid as u32 == player_id {
+            return Some(PlayerMoraleSnapshot {
+                values: decode_pmm_entry_7(e),
+            });
+        }
+    }
+    None
+}
+
+/// 独立写入某一项（或全部 7 项）实时士气值到 PlayerMoraleManager，并自动同步派生汇总字段与动态总评缓存
+/// - `target_pid = None`: 全队；`Some(pid)`: 单名球员
+/// - `pillar = None`: 全部 7 项同时写入；`Some(p)`: 仅写入指定单项
+/// - `value`: 目标士气值 (`0..=100`，推荐 92 命中全 5 种性格最高档「非常满意」)
+pub fn set_live_morale_pillar(
+    p: &GameProcess,
+    target_pid: Option<u32>,
+    pillar: Option<MoralePillar>,
+    value: i32,
+) -> Result<usize> {
+    let cm = CareerLiveManagers::resolve(p)
+        .ok_or_else(|| anyhow!("未检测到生涯模式实时管理器（请先载入生涯存档）"))?;
+    let pmm = cm
+        .morale_mgr
+        .ok_or_else(|| anyhow!("未检测到生涯士气管理器 (PlayerMoraleManager)"))?;
+    let beg = p.read::<u64>(pmm + 0x528).unwrap_or(0);
+    let end = p.read::<u64>(pmm + 0x530).unwrap_or(0);
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) > 256 * 0x60 {
+        bail!("当前生涯士气列表为空，请先载入生涯存档");
+    }
+
+    let val = value.clamp(0, 100);
+    let val_f = val as f32;
+
+    // 读取游戏内合同/出场时间组合权重，用于精确更新派生汇总字段 +0x28 与 +0x34
+    let (cw1, cw2) = match (p.read::<i32>(pmm + 0x3A4), p.read::<i32>(pmm + 0x3A8)) {
+        (Ok(a), Ok(b)) if a >= 0 && b >= 0 && a + b == 100 => (a, b),
+        _ => (75, 25),
+    };
+    let (pw1, pw2) = match (p.read::<i32>(pmm + 0x1FC), p.read::<i32>(pmm + 0x200)) {
+        (Ok(a), Ok(b)) if a >= 0 && b >= 0 && a + b == 100 => (a as f32, b as f32),
+        _ => (40.0, 60.0),
+    };
+
+    let n = ((end - beg) as usize) / 0x60;
+    let mut updated = 0usize;
+    for i in 0..n {
+        let addr = beg as usize + i * 0x60;
+        let pid = p.read::<i32>(addr).unwrap_or(-1);
+        if pid <= 0 {
+            continue;
+        }
+        if target_pid.is_some_and(|want| want != pid as u32) {
+            continue;
+        }
+        let ok = match pillar {
+            None => {
+                let mut all_ok = true;
+                for off in [0x18usize, 0x1C, 0x20, 0x24, 0x28, 0x2C, 0x34] {
+                    all_ok &= p.write::<i32>(addr + off, val).is_ok();
+                }
+                all_ok &= p.write::<f32>(addr + 0x30, val_f).is_ok();
+                all_ok &= p.write::<f32>(addr + 0x38, val_f).is_ok();
+                all_ok
+            }
+            Some(MoralePillar::TeamPerf) => p.write::<i32>(addr + 0x18, val).is_ok(),
+            Some(MoralePillar::PlayerPerf) => p.write::<i32>(addr + 0x1C, val).is_ok(),
+            Some(MoralePillar::ContractWage) => {
+                let ok1 = p.write::<i32>(addr + 0x20, val).is_ok();
+                let cur_len = p.read::<i32>(addr + 0x24).unwrap_or(val);
+                let comb = ((val * cw1 + cur_len * cw2) / 100).clamp(0, 120);
+                let _ = p.write::<i32>(addr + 0x28, comb);
+                ok1
+            }
+            Some(MoralePillar::ContractLen) => {
+                let ok1 = p.write::<i32>(addr + 0x24, val).is_ok();
+                let cur_wage = p.read::<i32>(addr + 0x20).unwrap_or(val);
+                let comb = ((cur_wage * cw1 + val * cw2) / 100).clamp(0, 120);
+                let _ = p.write::<i32>(addr + 0x28, comb);
+                ok1
+            }
+            Some(MoralePillar::SquadRole) => {
+                let ok1 = p.write::<f32>(addr + 0x38, val_f).is_ok();
+                let cur_pt = p.read::<f32>(addr + 0x30).unwrap_or(val_f);
+                let comb = ((val_f * pw1 + cur_pt * pw2) / 100.0).round().clamp(0.0, 120.0) as i32;
+                let _ = p.write::<i32>(addr + 0x34, comb);
+                ok1
+            }
+            Some(MoralePillar::PlayTime) => {
+                let ok1 = p.write::<f32>(addr + 0x30, val_f).is_ok();
+                let cur_role = p.read::<f32>(addr + 0x38).unwrap_or(val_f);
+                let comb = ((cur_role * pw1 + val_f * pw2) / 100.0).round().clamp(0.0, 120.0) as i32;
+                let _ = p.write::<i32>(addr + 0x34, comb);
+                ok1
+            }
+            Some(MoralePillar::Overall) => p.write::<i32>(addr + 0x2C, val).is_ok(),
+        };
+        if ok {
+            updated += 1;
+        }
+    }
+
+    if updated > 0 {
+        let _ = CareerLiveManagers::trigger_dom_refresh(p);
+    }
+    Ok(updated)
+}
+
 /// 从生涯实时 SquadRoleManager (hub[0x57]) 读取单个球员当前的出场时间定位 (1..=5)
 pub fn read_live_squad_role(p: &GameProcess, player_id: u32) -> Option<u8> {
     let cm = CareerLiveManagers::resolve(p)?;

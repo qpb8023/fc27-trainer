@@ -13,9 +13,11 @@
 use crate::config::{Config, StaminaCfg, DIFFICULTY_LEVELS};
 use crate::process::GameProcess;
 use crate::tdb::{
-    read_live_squad_role, set_live_career_max_squad_size, set_live_coach_slots,
+    read_live_player_morale, read_live_squad_morale, read_live_squad_role,
+    set_live_career_max_squad_size, set_live_coach_slots, set_live_morale_pillar,
     set_live_squad_role_and_playtime, squad_role_name, upgrade_live_coach_market_5star,
-    CareerBatchWrite, DirectPlayerWrite, PlayerCatalog, PlayerFieldSnapshot,
+    CareerBatchWrite, DirectPlayerWrite, MoralePillar, PlayerCatalog, PlayerFieldSnapshot,
+    PlayerMoraleSnapshot, SquadMoraleSummary, ALL_MORALE_PILLARS,
 };
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
@@ -95,8 +97,8 @@ pub struct Trainer {
     coach_5star_state: Option<TransferUnlockState>,
     // 生涯模式转会名单 / 全球员瞬间探查完毕 Hook
     instant_scout_state: Option<TransferUnlockState>,
-    // 生涯模式出场时间满意度锁定 Hook (PMM::UpdateRoleMorale1 + PMM::UpdatePlayTimeMorale)
-    playtime_happy_state: Option<TransferUnlockState>,
+    // 生涯模式 7 项独立士气锁定补丁备份 (与 ALL_MORALE_PILLARS 0..7 一一对应)
+    morale_lock_states: [Option<(usize, Vec<u8>)>; 7],
     // 局内黑哨特权 Hook (我方犯规不吃牌 / 我方犯规不吹哨 / 对面禁区内一碰就点球)
     black_whistle_state: Option<TransferUnlockState>,
     our_stamina_flag: Arc<AtomicBool>,
@@ -132,7 +134,8 @@ pub struct Trainer {
     pub unlimited_coach_slots: bool,
     pub coach_market_5star: bool,
     pub instant_scout_enabled: bool,
-    pub lock_playtime_happy_enabled: bool,
+    /// 7 项独立士气锁定开关状态 (顺序对应 ALL_MORALE_PILLARS)
+    pub morale_locks: [bool; 7],
     pub no_kick_error: bool,
     pub force_shot_side: i32, // -2=关(默认), 1=左角, 2=右角
     pub no_cpu_gk_rush: bool,
@@ -160,7 +163,7 @@ impl Trainer {
             coach_slots_state: None,
             coach_5star_state: None,
             instant_scout_state: None,
-            playtime_happy_state: None,
+            morale_lock_states: std::array::from_fn(|_| None),
             black_whistle_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
             opp_drain_flag: Arc::new(AtomicBool::new(false)),
@@ -187,7 +190,7 @@ impl Trainer {
             unlimited_coach_slots: false,
             coach_market_5star: false,
             instant_scout_enabled: false,
-            lock_playtime_happy_enabled: false,
+            morale_locks: [false; 7],
             no_kick_error: false,
             force_shot_side: -2,
             no_cpu_gk_rush: false,
@@ -331,14 +334,15 @@ impl Trainer {
                 self.instant_scout_enabled = true;
             }
         }
-        // 自动检测 FC27.exe 是否残留上次未清理的「全队士气与出场时间锁满」补丁（兼容旧版仅 2 处补丁，自动升级至 7 处全锁）
-        let pm1_addr = p.module_base + PMM_ROLE_MORALE1_RVA;
-        let mut cur_pm1 = [0u8; 11];
-        let mut pre_morale_lock = false;
-        if p.read_bytes(pm1_addr, &mut cur_pm1).is_ok() && cur_pm1 == PMM_RET_92_11 {
-            pre_morale_lock = true;
-            for &(rva, orig) in PMM_ALL_MORALE_ORIG {
-                let _ = p.patch_code(p.module_base + rva, orig);
+        // 逐项自动检测 FC27.exe 是否残留上次未清理的 7 项士气锁定补丁
+        for pillar in ALL_MORALE_PILLARS {
+            let idx = pillar.index();
+            let (rva, orig, patch) = pmm_pillar_spec(pillar);
+            let addr = p.module_base + rva;
+            let mut cur = vec![0u8; orig.len()];
+            if p.read_bytes(addr, &mut cur).is_ok() && cur.as_slice() == patch {
+                self.morale_lock_states[idx] = Some((addr, orig.to_vec()));
+                self.morale_locks[idx] = true;
             }
         }
         // 自动检测 FC27.exe 是否残留上次未清理的黑哨 Hook：先恢复原始字节，稍后按残留开关用新版跳板重装（确保热更新后立即生效）
@@ -371,9 +375,6 @@ impl Trainer {
             if pre_frozen { " [检测到比赛时间已冻结，可随时解除]" } else { "" }
         );
         self.proc = Some(Arc::new(p));
-        if pre_morale_lock {
-            let _ = self.set_lock_playtime_happy(true);
-        }
         if pre_bw.0 || pre_bw.1 || pre_bw.2 {
             self.bw_no_cards = pre_bw.0;
             self.bw_no_fouls = pre_bw.1;
@@ -404,7 +405,7 @@ impl Trainer {
         let _ = self.set_unlimited_coach_slots(false);
         let _ = self.set_coach_market_5star(false);
         let _ = self.set_instant_scout(false);
-        let _ = self.set_lock_playtime_happy(false);
+        let _ = self.set_all_morale_locks(false);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
         self.our_stamina_flag.store(false, Ordering::Relaxed);
@@ -1883,71 +1884,147 @@ impl Trainer {
     }
 
     // ============================================================
-    // 16h. 生涯模式全队士气与出场时间永久锁满（不掉士气 / 不闹离队）& 球队角色(出场时间定位)修改
-    //      覆盖 PlayerMoraleManager (PMM) 全部 7 个结算函数（4 维子士气 + 综合士气）：
-    //        1. UpdateRoleMorale1      (0x7DF8220) -> 92.0f (球队角色)
-    //        2. UpdatePlayTimeMorale   (0x7DF6D80) -> 92.0f (出场时间)
-    //        3. ComputeTeamPerfMorale  (0x7DF86EC) -> 92    (球队表现)
-    //        4. ComputePlayerPerfMorale(0x7DF75B0) -> 92    (个人表现)
-    //        5. ComputeContractWage    (0x7DF8824) -> 92    (合同薪资)
-    //        6. ComputeContractLen     (0x7DF5E48) -> 92    (合同年限)
-    //        7. ComputeOverallMorale   (0x7DF6430) -> 92    (综合士气 / 球队总士气计算源头)
-    //      开启时立即把当前全队全部 9 项士气字段拉满至 92 (非常满意)，无论玩多少场都不掉球队士气；
-    //      关闭时 100% 精确还原全部 7 处原版代码。
+    // 16h. 生涯模式 7 项独立士气读写与锁定 & 球队角色(出场时间定位)修改
+    //      7 项均可独立开关锁定、独立单次修改任意值、并实时读取全队与单人当前数值：
+    //        0. 球队表现 (0x7DF86EC -> 92)
+    //        1. 个人表现 (0x7DF75B0 -> 92)
+    //        2. 合同薪资 (0x7DF8824 -> 92)
+    //        3. 合同年限 (0x7DF5E48 -> 92)
+    //        4. 球队角色 (0x7DF8220 -> 92.0f)
+    //        5. 出场时间 (0x7DF6D80 -> 92.0f)
+    //        6. 综合士气 (0x7DF6430 -> 92)
     // ============================================================
-    pub fn set_lock_playtime_happy(&mut self, on: bool) -> Result<String> {
+    pub fn any_morale_locked(&self) -> bool {
+        self.morale_locks.iter().any(|&b| b)
+    }
+
+    pub fn all_morale_locked(&self) -> bool {
+        self.morale_locks.iter().all(|&b| b)
+    }
+
+    pub fn set_morale_pillar_lock(&mut self, pillar: MoralePillar, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        let idx = pillar.index();
+        let label = pillar.label();
+        let (rva, orig, patch) = pmm_pillar_spec(pillar);
+        let addr = p.module_base + rva;
+
+        if !on {
+            if let Some((saved_addr, saved_orig)) = self.morale_lock_states[idx].take() {
+                let _ = p.patch_code(saved_addr, &saved_orig);
+            } else {
+                let mut cur = vec![0u8; orig.len()];
+                if p.read_bytes(addr, &mut cur).is_ok() && cur.as_slice() == patch {
+                    let _ = p.patch_code(addr, orig);
+                }
+            }
+            self.morale_locks[idx] = false;
+            return Ok(format!("🔓 已解除「{label}」士气锁定，恢复游戏原版结算"));
+        }
+
+        if self.morale_lock_states[idx].is_none() {
+            let mut cur = vec![0u8; orig.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur.as_slice() != orig && cur.as_slice() != patch {
+                bail!("士气锁定点「{label}」({addr:#X}) 字节不匹配: {cur:02X?}");
+            }
+            if cur.as_slice() != patch {
+                p.patch_code(addr, patch)?;
+            }
+            self.morale_lock_states[idx] = Some((addr, orig.to_vec()));
+        }
+        self.morale_locks[idx] = true;
+
+        let note = match set_live_morale_pillar(&p, None, Some(pillar), 92) {
+            Ok(n) if n > 0 => format!("已同步将当前全队 {n} 人的「{label}」拉满至 92"),
+            _ => format!("已预开启，载入生涯存档后「{label}」将永久锁满 92"),
+        };
+        Ok(format!("🔒 「{label}」永久锁满已开启！{note}"))
+    }
+
+    pub fn set_all_morale_locks(&mut self, on: bool) -> Result<String> {
         let p = self.proc()?;
         if !on {
-            if let Some(st) = self.playtime_happy_state.take() {
-                for (addr, orig) in st.patches.into_iter().rev() {
+            for pillar in ALL_MORALE_PILLARS {
+                let idx = pillar.index();
+                if let Some((addr, orig)) = self.morale_lock_states[idx].take() {
                     let _ = p.patch_code(addr, &orig);
                 }
+                self.morale_locks[idx] = false;
             }
-            self.lock_playtime_happy_enabled = false;
-            return Ok("已关闭「全队士气与出场时间永远拉满」，恢复原版士气与出场时间结算".into());
+            return Ok("🔓 已解除全部 7 项士气锁定，恢复游戏原版结算".into());
         }
 
-        if self.playtime_happy_state.is_none() {
-            let plan: &[(usize, &[u8], &[u8], &str)] = &[
-                (PMM_ROLE_MORALE1_RVA, &PMM_ROLE_MORALE1_ORIG, &PMM_RET_92_11, "球队角色"),
-                (PMM_PLAYTIME_MORALE_RVA, &PMM_PLAYTIME_MORALE_ORIG, &PMM_RET_92_10, "出场时间"),
-                (PMM_TEAM_PERF_RVA, &PMM_TEAM_PERF_ORIG, &PMM_RET_I32_92_10, "球队表现"),
-                (PMM_PLAYER_PERF_RVA, &PMM_PLAYER_PERF_ORIG, &PMM_RET_I32_92_10, "个人表现"),
-                (PMM_CONTRACT_WAGE_RVA, &PMM_CONTRACT_WAGE_ORIG, &PMM_RET_I32_92_7, "合同薪资"),
-                (PMM_CONTRACT_LEN_RVA, &PMM_CONTRACT_LEN_ORIG, &PMM_RET_I32_92_7, "合同年限"),
-                (PMM_OVERALL_MORALE_RVA, &PMM_OVERALL_MORALE_ORIG, &PMM_RET_I32_92_10, "综合士气"),
-            ];
-            for &(rva, orig, patch, label) in plan {
-                let addr = p.module_base + rva;
-                let mut cur = vec![0u8; orig.len()];
-                p.read_bytes(addr, &mut cur)?;
-                if cur.as_slice() != orig && cur.as_slice() != patch {
-                    bail!("士气锁定点「{label}」({addr:#X}) 字节不匹配: {cur:02X?}");
-                }
+        // 先整体校验再写入，确保原子回滚
+        for pillar in ALL_MORALE_PILLARS {
+            let (rva, orig, patch) = pmm_pillar_spec(pillar);
+            let addr = p.module_base + rva;
+            let mut cur = vec![0u8; orig.len()];
+            p.read_bytes(addr, &mut cur)?;
+            if cur.as_slice() != orig && cur.as_slice() != patch {
+                bail!("士气锁定点「{}」({addr:#X}) 字节不匹配: {cur:02X?}", pillar.label());
             }
-            let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
-            for &(rva, orig, patch, _) in plan {
-                let addr = p.module_base + rva;
-                if let Err(e) = p.patch_code(addr, patch) {
-                    for (ra, ro) in applied.into_iter().rev() {
+        }
+        let mut newly_applied: Vec<MoralePillar> = Vec::new();
+        for pillar in ALL_MORALE_PILLARS {
+            let idx = pillar.index();
+            if self.morale_lock_states[idx].is_some() {
+                self.morale_locks[idx] = true;
+                continue;
+            }
+            let (rva, orig, patch) = pmm_pillar_spec(pillar);
+            let addr = p.module_base + rva;
+            if let Err(e) = p.patch_code(addr, patch) {
+                for rp in newly_applied.into_iter().rev() {
+                    let ri = rp.index();
+                    if let Some((ra, ro)) = self.morale_lock_states[ri].take() {
                         let _ = p.patch_code(ra, &ro);
                     }
-                    return Err(e);
+                    self.morale_locks[ri] = false;
                 }
-                applied.push((addr, orig.to_vec()));
+                return Err(e);
             }
-            self.playtime_happy_state = Some(TransferUnlockState {
-                cave_addr: 0,
-                patches: applied,
-            });
+            self.morale_lock_states[idx] = Some((addr, orig.to_vec()));
+            self.morale_locks[idx] = true;
+            newly_applied.push(pillar);
         }
-        self.lock_playtime_happy_enabled = true;
 
-        let note = match set_live_squad_role_and_playtime(&p, None, None, true) {
-            Ok((_, m_cnt)) if m_cnt > 0 => format!("已立即将当前全队 {m_cnt} 名球员的全部 4 维士气与球队总士气拉满至非常满意"),
-            _ => "已预开启，载入生涯存档后全队士气与出场时间将永远锁满".into(),
+        let note = match set_live_morale_pillar(&p, None, None, 92) {
+            Ok(n) if n > 0 => format!("已立即将当前全队 {n} 人的全部 7 项士气拉满至 92"),
+            _ => "已预开启，载入生涯存档后全部 7 项士气将永久锁满".into(),
         };
-        Ok(format!("😊 全队士气与出场时间永远拉满已开启！{note}（玩再多局、坐板凳、低薪合同或不开发布会都不会掉士气）"))
+        Ok(format!("🔒 全部 7 项士气永久锁满已开启！{note}"))
+    }
+
+    pub fn write_live_morale_pillar(
+        &self,
+        target_pid: Option<u32>,
+        pillar: Option<MoralePillar>,
+        value: i32,
+    ) -> Result<String> {
+        let p = self.proc()?;
+        let val = value.clamp(0, 100);
+        let cnt = set_live_morale_pillar(&p, target_pid, pillar, val)?;
+        let what = pillar.map(|x| x.label()).unwrap_or("全部 7 项士气");
+        match target_pid {
+            Some(pid) => {
+                if cnt == 0 {
+                    bail!("未在当前生涯执教球队中找到球员 ID={pid}");
+                }
+                Ok(format!("✨ 已将球员 ID {pid} 的「{what}」写入为 {val}"))
+            }
+            None => Ok(format!("✨ 已将当前全队 {cnt} 名球员的「{what}」写入为 {val}")),
+        }
+    }
+
+    pub fn read_live_squad_morale(&self) -> Option<SquadMoraleSummary> {
+        let p = self.proc.as_ref()?;
+        read_live_squad_morale(p)
+    }
+
+    pub fn read_live_player_morale(&self, player_id: u32) -> Option<PlayerMoraleSnapshot> {
+        let p = self.proc.as_ref()?;
+        read_live_player_morale(p, player_id)
     }
 
     pub fn read_live_squad_role(&self, player_id: u32) -> Option<u8> {
@@ -2864,15 +2941,18 @@ const PMM_RET_92_10: [u8; 10] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E,
 const PMM_RET_92_11: [u8; 11] = [0xB8, 0x00, 0x00, 0xB8, 0x42, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3, 0x90];
 const PMM_RET_I32_92_7: [u8; 7] = [0xB8, 0x5C, 0x00, 0x00, 0x00, 0xC3, 0x90];
 const PMM_RET_I32_92_10: [u8; 10] = [0xB8, 0x5C, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90, 0x90];
-const PMM_ALL_MORALE_ORIG: &[(usize, &[u8])] = &[
-    (PMM_ROLE_MORALE1_RVA, &PMM_ROLE_MORALE1_ORIG),
-    (PMM_PLAYTIME_MORALE_RVA, &PMM_PLAYTIME_MORALE_ORIG),
-    (PMM_TEAM_PERF_RVA, &PMM_TEAM_PERF_ORIG),
-    (PMM_PLAYER_PERF_RVA, &PMM_PLAYER_PERF_ORIG),
-    (PMM_CONTRACT_WAGE_RVA, &PMM_CONTRACT_WAGE_ORIG),
-    (PMM_CONTRACT_LEN_RVA, &PMM_CONTRACT_LEN_ORIG),
-    (PMM_OVERALL_MORALE_RVA, &PMM_OVERALL_MORALE_ORIG),
-];
+
+fn pmm_pillar_spec(pillar: MoralePillar) -> (usize, &'static [u8], &'static [u8]) {
+    match pillar {
+        MoralePillar::TeamPerf => (PMM_TEAM_PERF_RVA, &PMM_TEAM_PERF_ORIG, &PMM_RET_I32_92_10),
+        MoralePillar::PlayerPerf => (PMM_PLAYER_PERF_RVA, &PMM_PLAYER_PERF_ORIG, &PMM_RET_I32_92_10),
+        MoralePillar::ContractWage => (PMM_CONTRACT_WAGE_RVA, &PMM_CONTRACT_WAGE_ORIG, &PMM_RET_I32_92_7),
+        MoralePillar::ContractLen => (PMM_CONTRACT_LEN_RVA, &PMM_CONTRACT_LEN_ORIG, &PMM_RET_I32_92_7),
+        MoralePillar::SquadRole => (PMM_ROLE_MORALE1_RVA, &PMM_ROLE_MORALE1_ORIG, &PMM_RET_92_11),
+        MoralePillar::PlayTime => (PMM_PLAYTIME_MORALE_RVA, &PMM_PLAYTIME_MORALE_ORIG, &PMM_RET_92_10),
+        MoralePillar::Overall => (PMM_OVERALL_MORALE_RVA, &PMM_OVERALL_MORALE_ORIG, &PMM_RET_I32_92_10),
+    }
+}
 
 // Bus_1bb9090 (FC27.exe+0x1BB9090): 替补席人数(0x9A) & 换人窗口总数(0x9B) 全模式消息拦截
 const BUS_HOOK_SIG: &str =
