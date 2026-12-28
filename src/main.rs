@@ -3455,11 +3455,19 @@ impl TrainerApp {
         let coach_5star = self.trainer.coach_market_5star;
         let inst_scout = self.trainer.instant_scout_enabled;
         let unlock_contract = self.trainer.unlock_contract_renewal_enabled;
+        let lock_form_hot = self.trainer.lock_form_hot_enabled;
 
         // 卡片 1：实时开关（点击即刻生效）
         let transfer_panel = panel("🔓 生涯实时开关（点击即刻生效，关闭即还原 — 无需额外点确认）")
             .child(
                 row()
+                    .child(switch_btn("lock_form_hot", "全队状态永远火热(+2总评不掉)", lock_form_hot).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let r = this.trainer.set_lock_form_hot(!lock_form_hot);
+                            this.report(r);
+                            cx.notify();
+                        }),
+                    ))
                     .child(switch_btn("unlock_xfer", "去掉转会限制 + 兴趣极高", unlock_xfer).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let r = this.trainer.set_unlock_transfers(!unlock_xfer);
@@ -3504,7 +3512,7 @@ impl TrainerApp {
                     )),
             )
             .child(div().text_xs().text_color(rgb(DIM)).child(
-                "说明：「随时续约合同」可立刻解除「目前无意进行合同谈判」、180 天刚续约冷却与申请离队限制；人数扩充解除 52 人签约限制与自动裁员。",
+                "说明：「全队状态永远火热」点亮后立刻拉满全队比赛状态（+2 总评）并永久锁死，坐再久板凳都不会掉成 -2 总评；「随时续约合同」可解除无意谈判与 180 天冷却。",
             ));
 
         // 卡片 1b：7 项士气实时监测 & 拆分独立修改 / 锁定面板

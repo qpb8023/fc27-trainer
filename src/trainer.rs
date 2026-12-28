@@ -15,9 +15,10 @@ use crate::process::GameProcess;
 use crate::tdb::{
     read_live_player_morale, read_live_squad_morale, read_live_squad_role,
     set_live_career_max_squad_size, set_live_coach_slots, set_live_morale_pillar,
-    set_live_squad_role_and_playtime, squad_role_name, upgrade_live_coach_market_5star,
-    CareerBatchWrite, DirectPlayerWrite, MoralePillar, PlayerCatalog, PlayerFieldSnapshot,
-    PlayerMoraleSnapshot, SquadMoraleSummary, ALL_MORALE_PILLARS,
+    set_live_squad_form_max, set_live_squad_role_and_playtime, squad_role_name,
+    upgrade_live_coach_market_5star, CareerBatchWrite, DirectPlayerWrite, MoralePillar,
+    PlayerCatalog, PlayerFieldSnapshot, PlayerMoraleSnapshot, SquadMoraleSummary,
+    ALL_MORALE_PILLARS,
 };
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
@@ -99,6 +100,8 @@ pub struct Trainer {
     instant_scout_state: Option<TransferUnlockState>,
     // 生涯模式随时续约合同补丁 (解除「无意进行合同谈判」白名单 + 180 天续约冷却 + 谈判失败冷却)
     contract_renewal_state: Option<TransferUnlockState>,
+    // 生涯模式全队比赛状态永远火热补丁 (PFM::ComputeFormScore -> 100, PFM::ScoreToTier -> 5 / +2总评)
+    form_hot_state: Option<TransferUnlockState>,
     // 生涯模式 7 项独立士气锁定补丁备份 (与 ALL_MORALE_PILLARS 0..7 一一对应)
     morale_lock_states: [Option<(usize, Vec<u8>)>; 7],
     // 局内黑哨特权 Hook (我方犯规不吃牌 / 我方犯规不吹哨 / 对面禁区内一碰就点球)
@@ -137,6 +140,7 @@ pub struct Trainer {
     pub coach_market_5star: bool,
     pub instant_scout_enabled: bool,
     pub unlock_contract_renewal_enabled: bool,
+    pub lock_form_hot_enabled: bool,
     /// 7 项独立士气锁定开关状态 (顺序对应 ALL_MORALE_PILLARS)
     pub morale_locks: [bool; 7],
     pub no_kick_error: bool,
@@ -167,6 +171,7 @@ impl Trainer {
             coach_5star_state: None,
             instant_scout_state: None,
             contract_renewal_state: None,
+            form_hot_state: None,
             morale_lock_states: std::array::from_fn(|_| None),
             black_whistle_state: None,
             our_stamina_flag: Arc::new(AtomicBool::new(false)),
@@ -195,6 +200,7 @@ impl Trainer {
             coach_market_5star: false,
             instant_scout_enabled: false,
             unlock_contract_renewal_enabled: false,
+            lock_form_hot_enabled: false,
             morale_locks: [false; 7],
             no_kick_error: false,
             force_shot_side: -2,
@@ -354,6 +360,19 @@ impl Trainer {
             });
             self.unlock_contract_renewal_enabled = true;
         }
+        // 自动检测 FC27.exe 是否残留上次未清理的「全队比赛状态永远火热」补丁
+        let pfm_score_addr = p.module_base + PFM_COMPUTE_SCORE_RVA;
+        let mut cur_pfm = [0u8; 8];
+        if p.read_bytes(pfm_score_addr, &mut cur_pfm).is_ok() && cur_pfm == PFM_COMPUTE_SCORE_PATCH {
+            self.form_hot_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: vec![
+                    (p.module_base + PFM_COMPUTE_SCORE_RVA, PFM_COMPUTE_SCORE_ORIG.to_vec()),
+                    (p.module_base + PFM_SCORE_TO_TIER_RVA, PFM_SCORE_TO_TIER_ORIG.to_vec()),
+                ],
+            });
+            self.lock_form_hot_enabled = true;
+        }
         // 逐项自动检测 FC27.exe 是否残留上次未清理的 7 项士气锁定补丁
         for pillar in ALL_MORALE_PILLARS {
             let idx = pillar.index();
@@ -426,6 +445,7 @@ impl Trainer {
         let _ = self.set_coach_market_5star(false);
         let _ = self.set_instant_scout(false);
         let _ = self.set_unlock_contract_renewal(false);
+        let _ = self.set_lock_form_hot(false);
         let _ = self.set_all_morale_locks(false);
         let _ = self.set_infinite_stamina(false);
         let _ = self.set_opp_zero_stamina(false);
@@ -1958,6 +1978,62 @@ impl Trainer {
     }
 
     // ============================================================
+    // 16g3. 生涯模式全队比赛状态永远火热（永久 Tier 5 / +2 总评，彻底防止坐板凳/赛后掉到 -2 总评）
+    //       - PFM::ComputeFormScore (0x7EA0C78): 直接返回 100
+    //       - PFM::ScoreToTier      (0x7EA3638): 直接返回 5 (最高档火热，+2 总评)
+    //       开启时立即将当前全队实时状态拉满并刷新 DynamicOverallManager，关闭 100% 还原原版结算
+    // ============================================================
+    pub fn set_lock_form_hot(&mut self, on: bool) -> Result<String> {
+        let p = self.proc()?;
+        if !on {
+            if let Some(st) = self.form_hot_state.take() {
+                for (addr, orig) in st.patches.into_iter().rev() {
+                    let _ = p.patch_code(addr, &orig);
+                }
+            }
+            self.lock_form_hot_enabled = false;
+            return Ok("已关闭「全队状态永远火热」，恢复原版赛后状态结算".into());
+        }
+
+        if self.form_hot_state.is_none() {
+            let plan: &[(usize, &[u8], &[u8], &str)] = &[
+                (PFM_COMPUTE_SCORE_RVA, &PFM_COMPUTE_SCORE_ORIG, &PFM_COMPUTE_SCORE_PATCH, "PFM::ComputeFormScore"),
+                (PFM_SCORE_TO_TIER_RVA, &PFM_SCORE_TO_TIER_ORIG, &PFM_SCORE_TO_TIER_PATCH, "PFM::ScoreToTier"),
+            ];
+            for &(rva, orig, patch, label) in plan {
+                let addr = p.module_base + rva;
+                let mut cur = vec![0u8; orig.len()];
+                p.read_bytes(addr, &mut cur)?;
+                if cur.as_slice() != orig && cur.as_slice() != patch {
+                    bail!("状态火热锁定点「{label}」({addr:#X}) 字节不匹配: {cur:02X?}");
+                }
+            }
+            let mut applied: Vec<(usize, Vec<u8>)> = Vec::with_capacity(plan.len());
+            for &(rva, orig, patch, _) in plan {
+                let addr = p.module_base + rva;
+                if let Err(e) = p.patch_code(addr, patch) {
+                    for (ra, ro) in applied.into_iter().rev() {
+                        let _ = p.patch_code(ra, &ro);
+                    }
+                    return Err(e);
+                }
+                applied.push((addr, orig.to_vec()));
+            }
+            self.form_hot_state = Some(TransferUnlockState {
+                cave_addr: 0,
+                patches: applied,
+            });
+        }
+        self.lock_form_hot_enabled = true;
+
+        let note = match set_live_squad_form_max(&p) {
+            Ok(n) if n > 0 => format!("已立即将当前全队 {n} 人的比赛状态拉满至火热 (+2 总评) 并刷新动态总评"),
+            _ => "已预开启，载入生涯存档后全队比赛状态将永远保持火热 (+2 总评)".into(),
+        };
+        Ok(format!("🔥 全队状态永远火热已开启！{note}（坐再久板凳、踢再多局都不会再掉到 -2 总评）"))
+    }
+
+    // ============================================================
     // 16h. 生涯模式 7 项独立士气读写与锁定 & 球队角色(出场时间定位)修改
     //      7 项均可独立开关锁定、独立单次修改任意值、并实时读取全队与单人当前数值：
     //        0. 球队表现 (0x7DF86EC -> 92)
@@ -3008,6 +3084,14 @@ const CONTRACT_FLAG80_ORIG: [u8; 7] = [0x48, 0x81, 0x0F, 0x80, 0x00, 0x00, 0x00]
 const CONTRACT_FLAG100_RVA: usize = 0x7F2_F442;
 const CONTRACT_FLAG100_ORIG: [u8; 7] = [0x48, 0x81, 0x0F, 0x00, 0x01, 0x00, 0x00];
 const NOP_7: [u8; 7] = [0x90; 7];
+
+// 生涯模式全队比赛状态永远火热补丁 (PlayerFormManager::ComputeFormScore -> 100, ScoreToTier -> 5)
+const PFM_COMPUTE_SCORE_RVA: usize = 0x7EA_0C78;
+const PFM_COMPUTE_SCORE_ORIG: [u8; 8] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x45, 0x33, 0xD2];
+const PFM_COMPUTE_SCORE_PATCH: [u8; 8] = [0xB8, 0x64, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90]; // mov eax, 100; ret
+const PFM_SCORE_TO_TIER_RVA: usize = 0x7EA_3638;
+const PFM_SCORE_TO_TIER_ORIG: [u8; 12] = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x4C, 0x8D, 0x99, 0xF8, 0x01, 0x00, 0x00];
+const PFM_SCORE_TO_TIER_PATCH: [u8; 12] = [0xB8, 0x05, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]; // mov eax, 5; ret
 
 // 生涯模式全维度士气与出场时间永久锁满 (PlayerMoraleManager 全部 7 处结算函数，原地返回 92 / 92.0f)
 const PMM_ROLE_MORALE1_RVA: usize = 0x7DF_8220;

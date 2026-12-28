@@ -868,6 +868,49 @@ pub fn set_live_squad_role_and_playtime(
     Ok((role_cnt, morale_cnt))
 }
 
+/// 将当前生涯全队实时比赛状态 (PlayerFormManager) 立即拉满至最高档 Tier 5 (火热 / +2 总评)，
+/// 并同步刷新 DynamicOverallManager 动态总评缓存，让球队中心/球队管理立刻显示 +2 总评
+pub fn set_live_squad_form_max(p: &GameProcess) -> Result<usize> {
+    let cm = CareerLiveManagers::resolve(p)
+        .ok_or_else(|| anyhow!("未检测到生涯模式实时管理器（请先载入生涯存档）"))?;
+    let pfm = cm
+        .form_mgr
+        .ok_or_else(|| anyhow!("未检测到生涯比赛状态管理器 (PlayerFormManager)"))?;
+    let node = p.read::<u64>(pfm + 0x1C0).unwrap_or(0);
+    if !is_valid_ptr(node) {
+        bail!("当前生涯状态列表尚未初始化，请先载入生涯存档");
+    }
+    let beg = p.read::<u64>(node as usize + 0x08).unwrap_or(0);
+    let end = p.read::<u64>(node as usize + 0x10).unwrap_or(0);
+    if !is_valid_ptr(beg) || end <= beg || (end - beg) > 256 * 0x78 {
+        bail!("当前生涯状态列表为空，请先载入生涯存档");
+    }
+    let n = ((end - beg) as usize) / 0x78;
+    let mut updated = 0usize;
+    for i in 0..n {
+        let addr = beg as usize + i * 0x78;
+        let pid = p.read::<i32>(addr).unwrap_or(-1);
+        if pid <= 0 {
+            continue;
+        }
+        if p.write::<i32>(addr + 0x04, 100).is_ok() {
+            let _ = p.write::<u8>(addr + 0x08, 5);
+            for r in 0..10usize {
+                let _ = p.write::<f32>(addr + 0x0C + r * 4, 10.0);
+            }
+            let cur_s = p.read::<u16>(addr + 0x58).unwrap_or(0);
+            if cur_s < 100 {
+                let _ = p.write::<u16>(addr + 0x58, 100);
+            }
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        let _ = CareerLiveManagers::trigger_dom_refresh(p);
+    }
+    Ok(updated)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DomRefreshState {
     RefreshedNow,

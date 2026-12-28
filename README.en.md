@@ -49,6 +49,7 @@ Organized into 4 focused sub-tabs (**Stats & Form / Positions / PlayStyles / Sav
 
 ### 4. 🏆 Career Mode
 - **Instant Rule Switches (toggle on to activate, toggle off to restore)**:
+  - **Always Excellent Match Form (+2 OVR Lock)**: Immediately maxes squad form to top tier (+2 OVR) and locks post-match decay so benched stars never drop to `-2 OVR`
   - Remove transfer/signing restrictions and maximize player interest for your club (sign Icons and superstars even in lower leagues)
   - **Always Willing to Renew Contract**: Removes "not willing to negotiate a contract", 180-day renewal cooldown, and move-request blocks so you can renew any squad player anytime
   - Expand squad size limit (`52 → 200` players without forced releases)
